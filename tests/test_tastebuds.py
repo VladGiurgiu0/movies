@@ -482,6 +482,22 @@ class TestShareExport(unittest.TestCase):
         self.assertEqual(s["seen"], [111, 222, 333])   # rated 1/2/3; the 0-shortlist is unseen
         self.assertNotIn("model", s)                   # no model.json -> nothing attached
 
+    def test_saved_file_can_be_added_by_a_friend(self):
+        saved = (tb.DATA_DIR, tb.subprocess.Popen, tb.FRIENDS_PATH)
+        shown = []
+        tb.DATA_DIR, tb.subprocess.Popen = self.tmp, lambda cmd: shown.append(cmd)
+        tb.FRIENDS_PATH = os.path.join(self.tmp, "friends.json")
+        try:
+            self.assertEqual(tb.save_share_file("  Vlad / G. "), "vlad-g-tastebuds.json")
+            with open(os.path.join(self.tmp, "vlad-g-tastebuds.json"), encoding="utf-8") as f:
+                info = tb.save_friend(json.load(f))
+            self.assertEqual(tb.save_share_file(None), "tastebuds.json")
+            self.assertEqual(tb.save_share_file("../../x"), "x-tastebuds.json")   # stays in the folder
+        finally:
+            tb.DATA_DIR, tb.subprocess.Popen, tb.FRIENDS_PATH = saved
+        self.assertEqual((info["name"], info["count"]), ("Vlad / G.", 1))
+        self.assertEqual(len(shown), 3)
+
     def test_model_attached_only_when_well_formed(self):
         good = {"vocab": ["genre=Drama"], "theta": [0.5, 0.1], "mu": [0.2], "sd": [1.0],
                 "cv": {"auc": 0.7}, "version": "v1"}
@@ -1028,6 +1044,730 @@ class TestAboutAndVersion(unittest.TestCase):
     def test_page_carries_tmdb_attribution(self):
         self.assertIn("This product uses the TMDB API but is not endorsed or certified by TMDB.",
                       " ".join(tb.PAGE.split()))
+
+
+# --------------------------------------------------------------------------
+# Lists: move / remove a film, then undo it exactly
+# --------------------------------------------------------------------------
+class DataFolderCase(unittest.TestCase):
+    """Runs against a throwaway data folder and a real local server."""
+
+    def setUp(self):
+        import threading
+        from http.server import ThreadingHTTPServer
+        self.tmp = tempfile.mkdtemp()
+        self.saved = {k: getattr(tb, k) for k in
+                      ("MD_PATH", "WATCHLIST_PATH", "NOT_INTERESTED_PATH", "_poster_cache", "_director_cache")}
+        tb.MD_PATH = os.path.join(self.tmp, "movies.md")
+        tb.WATCHLIST_PATH = os.path.join(self.tmp, "watchlist.md")
+        tb.NOT_INTERESTED_PATH = os.path.join(self.tmp, "not-interested.md")
+        tb._poster_cache, tb._director_cache = {}, {}
+        tb._action_stack.clear(); tb._row_order.clear(); tb._undo_tickets.clear()
+        for path, text in ((tb.MD_PATH, MOVIES_MD), (tb.WATCHLIST_PATH, TestWatchlistView.WL_MD),
+                           (tb.NOT_INTERESTED_PATH, NOT_INTERESTED_OLD_MD)):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), tb.Handler)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        for k, v in self.saved.items():
+            setattr(tb, k, v)
+
+    def call(self, path, body=None, method=None):
+        import http.client
+        c = http.client.HTTPConnection("127.0.0.1", self.srv.server_address[1], timeout=5)
+        c.request(method or ("GET" if body is None else "POST"), path,
+                  body=None if body is None else json.dumps(body), headers={"X-Token": tb.TOKEN})
+        r = c.getresponse()
+        out = json.loads(r.read().decode("utf-8"))
+        c.close()
+        return r.status, out
+
+    def files(self):
+        out = []
+        for p in (tb.MD_PATH, tb.WATCHLIST_PATH, tb.NOT_INTERESTED_PATH):
+            with open(p, encoding="utf-8") as f:
+                out.append(f.read())
+        return out
+
+
+class TestListUndo(DataFolderCase):
+    FILM = {"id": 111, "title": "Aftersun", "year": "2022", "genres": "Drama", "link": "http://x/111"}
+
+    def test_move_then_undo_leaves_files_identical(self):
+        before = self.files()
+        for status in ("1", "2", "0", "watchlist", "not-interested"):
+            st, d = self.call("/api/setstatus", {"movie": self.FILM, "status": status})
+            self.assertEqual(st, 200)
+            self.assertNotEqual(self.files(), before)
+            self.assertTrue(self.call("/api/list-undo", {"undo": d["undo"]})[1]["ok"])
+            self.assertEqual(self.files(), before, status)     # word for word, date and order included
+
+    def test_remove_from_watchlist_then_undo(self):
+        before = self.files()
+        for mid in (11, 22):                                   # first row, last row
+            d = self.call("/api/wl-remove", {"id": mid})[1]
+            self.assertNotIn(mid, tb.watchlist_ids())
+            self.assertTrue(self.call("/api/list-undo", {"undo": d["undo"]})[1]["ok"])
+            self.assertEqual(self.files(), before)
+
+    def test_several_changes_undone_in_any_order(self):
+        import itertools
+        before = self.files()
+        films = (111, 222, 333)                                # neighbours in the file
+        for target in ("watchlist", "0"):                      # another file / the end of the same one
+            for moved in itertools.permutations(films):
+                for undone in itertools.permutations(films):
+                    t = {i: self.call("/api/setstatus", {"movie": {"id": i, "title": "T"}, "status": target})[1]["undo"]
+                         for i in moved}
+                    for i in undone:
+                        self.assertTrue(self.call("/api/list-undo", {"undo": t[i]})[1]["ok"])
+                    self.assertEqual(self.files(), before, (target, moved, undone))
+
+    def test_a_ticket_works_once_and_unknown_ones_change_nothing(self):
+        d = self.call("/api/wl-remove", {"id": 11})[1]
+        self.call("/api/list-undo", {"undo": d["undo"]})
+        before = self.files()
+        for t in (d["undo"], "nope", None):
+            self.assertFalse(self.call("/api/list-undo", {"undo": t})[1]["ok"])
+        self.assertEqual(self.files(), before)
+
+    def test_unknown_status_never_deletes_a_film(self):
+        before = self.files()
+        self.assertEqual(self.call("/api/setstatus", {"movie": self.FILM, "status": "bogus"})[0], 400)
+        self.assertEqual(self.files(), before)
+
+    def test_every_count_has_its_list(self):
+        s = tb.stats()
+        for st in "3210":
+            self.assertEqual(len(self.call("/api/rated?status=" + st)[1]["items"]), s[st], st)
+
+    def test_not_interested_leaves_the_not_seen_list(self):
+        film = {"id": 444, "title": "On The List", "year": "2004", "genres": "Drama", "link": "http://x/444"}
+        before = self.files()
+        d = self.call("/api/not-interested", {"movie": film})[1]
+        self.assertEqual((d["stats"]["0"], d["stats"]["notint"]), (0, 3))
+        self.call("/api/rec-undo", {"type": "not-interested", "movie": film, "undo": d["undo"]})
+        self.assertEqual(self.files(), before)
+        # libraries from before this change can hold a film in both files: count it once
+        with tb._io_lock:
+            tb.append_not_interested(film)
+        self.assertEqual(tb.stats()["0"], 0)
+        self.assertEqual(tb.get_rated("0"), [])
+
+
+class TestRaterUndo(DataFolderCase):
+    def test_undo_brings_back_the_not_seen_entry(self):
+        # a re-shown Not seen film, rated by mistake: undo used to drop it from the file
+        film = {"id": 444, "title": "On The List", "year": "2004", "genres": "Drama", "link": "http://x/444"}
+        before = self.files()
+        for path, body in (("/api/rate", {"rating": 3, "movie": film}), ("/api/watchlist", {"movie": film})):
+            self.call(path, body)
+            self.assertNotEqual(self.files(), before)
+            self.assertEqual(self.call("/api/undo", {})[1]["movie"]["id"], 444)
+            self.assertEqual(self.files(), before, path)
+
+    def test_nothing_to_undo_says_so(self):
+        self.assertTrue(self.call("/api/undo", {})[1]["nothing"])
+
+    def test_recommender_undo_with_and_without_ticket(self):
+        film = {"id": 9, "title": "New", "year": "2020", "genres": "Drama", "link": "http://x/9"}
+        before = self.files()
+        d = self.call("/api/rate", {"rating": 1, "movie": film, "stack": False})[1]
+        self.call("/api/rec-undo", {"type": "rate", "movie": film, "undo": d["undo"]})
+        self.assertEqual(self.files(), before)
+        self.call("/api/rate", {"rating": 1, "movie": film, "stack": False})
+        self.call("/api/rec-undo", {"type": "rate", "movie": film})     # e.g. after a restart
+        self.assertEqual(self.files(), before)
+
+
+class TestFailedLookupsAreNotRemembered(unittest.TestCase):
+    def test_offline_poster_and_director_are_retried(self):
+        keys = ("tmdb_get", "API_KEY", "_poster_cache", "_director_cache", "POSTER_CACHE_PATH", "DIRECTOR_CACHE_PATH")
+        saved = {k: getattr(tb, k) for k in keys}
+        tmp = tempfile.mkdtemp()
+        tb.API_KEY, tb._poster_cache, tb._director_cache = "k", {}, {}
+        tb.POSTER_CACHE_PATH = os.path.join(tmp, "p.json")
+        tb.DIRECTOR_CACHE_PATH = os.path.join(tmp, "d.json")
+
+        def offline(path, params):
+            raise OSError("offline")
+        try:
+            tb.tmdb_get = offline
+            self.assertIsNone(tb.fetch_poster(5))
+            self.assertIsNone(tb.fetch_director(5))
+            tb.tmdb_get = lambda path, params: {"poster_path": "/a.jpg", "crew": [{"job": "Director", "name": "D"}]}
+            self.assertTrue(tb.fetch_poster(5).endswith("/a.jpg"))
+            self.assertEqual(tb.fetch_director(5), "D")
+        finally:
+            for k, v in saved.items():
+                setattr(tb, k, v)
+
+
+class TestFriendLinks(unittest.TestCase):
+    def test_only_web_links_survive_an_import(self):
+        fr = tb._clean_friend({"name": "X", "likes": [
+            {"id": 1, "title": "A", "link": "https://www.themoviedb.org/movie/1"},
+            {"id": 2, "title": "B", "link": "javascript:alert(1)"}]})
+        self.assertEqual([m["link"] for m in fr["likes"]], ["https://www.themoviedb.org/movie/1", ""])
+
+
+# --------------------------------------------------------------------------
+# Updates
+# --------------------------------------------------------------------------
+class TestUpdater(unittest.TestCase):
+    """GitHub, the download, and the installer are all simulated."""
+    BODY = b"pretend installer" * 1000
+
+    def setUp(self):
+        import hashlib
+        self.saved = {k: getattr(tb, k) for k in ("VERSION", "can_install_updates", "QUIT_APP")}
+        self.urlopen, self.platform = tb.urllib.request.urlopen, sys.platform
+        self.tempdir = tempfile.tempdir
+        tempfile.tempdir = tempfile.mkdtemp()
+        tb.VERSION, tb.can_install_updates = "1.1.0", lambda: True
+        tb._update.clear(); tb._update.update(state="idle")
+        sys.platform = "darwin"
+        self.release = {"tag_name": "v1.2.0", "html_url": "https://github.com/VladGiurgiu0/movies/releases/tag/v1.2.0",
+                        "assets": [{"name": n, "size": len(self.BODY),
+                                    "digest": "sha256:" + hashlib.sha256(self.BODY).hexdigest(),
+                                    "browser_download_url": tb.RELEASE_FILES + "v1.2.0/" + n}
+                                   for n in tb.UPDATE_FILES.values()]}
+        self.body, self.asked = self.BODY, []
+
+        def fake(req, timeout=None):
+            import io
+            self.asked.append(req.full_url)
+            return io.BytesIO(json.dumps(self.release).encode() if req.full_url == tb.RELEASE_API else self.body)
+        tb.urllib.request.urlopen = fake
+
+    def tearDown(self):
+        tb.urllib.request.urlopen, sys.platform = self.urlopen, self.platform
+        tempfile.tempdir = self.tempdir
+        tb._update.clear(); tb._update.update(state="idle")
+        for k, v in self.saved.items():
+            setattr(tb, k, v)
+
+    def _download(self):
+        import time
+        self.assertTrue(tb.start_update_download()[0])
+        for _ in range(200):
+            if tb.update_status()["state"] != "downloading":
+                break
+            time.sleep(0.01)
+        return tb.update_status()
+
+    def test_versions_compare_as_numbers(self):
+        self.assertGreater(tb._version_tuple("v1.10.0"), tb._version_tuple("1.9.9"))
+        self.assertIsNone(tb._version_tuple("nightly"))
+
+    def test_same_or_older_release_is_not_offered(self):
+        for tag in ("v1.1.0", "v1.0.9"):
+            self.release["tag_name"] = tag
+            d = tb.check_for_update()
+            self.assertTrue(d["ok"])
+            self.assertFalse(d["newer"], tag)
+
+    def test_download_is_checked_then_opened_and_the_app_quits(self):
+        import threading
+        d = tb.check_for_update()
+        self.assertTrue(d["newer"] and d["can_install"])
+        self.assertEqual(self._download()["state"], "ready")
+        opened, quit_ = [], threading.Event()
+        popen, timer = tb.subprocess.Popen, tb.threading.Timer
+        tb.subprocess.Popen = lambda cmd: opened.append(cmd)
+        tb.threading.Timer = lambda s, f: timer(0.01, f)
+        tb.QUIT_APP = quit_.set
+        try:
+            self.assertEqual(tb.install_update(), (True, ""))
+            self.assertTrue(quit_.wait(2))
+        finally:
+            tb.subprocess.Popen, tb.threading.Timer = popen, timer
+        self.assertEqual(opened[0][0], "open")
+        self.assertTrue(opened[0][1].endswith("Tastebuds-Mac.dmg"))
+
+    def test_damaged_download_is_deleted_never_opened(self):
+        tb.check_for_update()
+        self.body = self.BODY[:-1] + b"X"
+        self.assertEqual(self._download()["state"], "error")
+        self.assertFalse(tb.install_update()[0])
+        self.assertEqual(os.listdir(os.path.join(tempfile.gettempdir(), "tastebuds-update")), [])
+
+    def test_only_our_own_release_files_with_a_checksum(self):
+        for change in ({"browser_download_url": "https://example.com/Tastebuds-Mac.dmg"}, {"digest": None},
+                       {"name": "Other.dmg"}):
+            keep = dict(self.release["assets"][0])
+            self.release["assets"][0].update(change)
+            self.assertFalse(tb.check_for_update()["can_install"], change)
+            self.assertFalse(tb.start_update_download()[0])
+            self.release["assets"][0] = keep
+
+    def test_running_from_code_only_informs(self):
+        tb.can_install_updates = self.saved["can_install_updates"]
+        d = tb.check_for_update()
+        self.assertTrue(d["newer"])
+        self.assertFalse(d["can_install"])
+
+    def test_offline_and_busy_are_explained(self):
+        import urllib.error
+
+        def offline(req, timeout=None):
+            raise urllib.error.URLError("no route")
+
+        def busy(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 403, "rate limit", {}, None)
+        tb.urllib.request.urlopen = offline
+        self.assertIn("internet connection", tb.check_for_update()["error"])
+        tb.urllib.request.urlopen = busy
+        self.assertIn("busy", tb.check_for_update()["error"])
+
+    def test_nothing_is_contacted_until_asked(self):
+        tb.update_status()
+        self.assertEqual(self.asked, [])
+
+    def test_file_names_match_the_release_workflow(self):
+        with open(os.path.join(ROOT, ".github", "workflows", "release.yml"), encoding="utf-8") as f:
+            wf = f.read()
+        for name in tb.UPDATE_FILES.values():
+            self.assertIn("dist/" + name, wf)
+
+
+# --------------------------------------------------------------------------
+# Recommender: key lookup, speed-up without changing the model, one at a time
+# --------------------------------------------------------------------------
+@unittest.skipUnless(HAS_NUMPY, "NumPy not installed")
+class TestRecommenderData(unittest.TestCase):
+    def test_key_in_the_data_folder_is_found(self):
+        # the app saves the key in the data folder; the recommender used to look
+        # only next to the code, and silently went without film details
+        env = os.environ.pop("TMDB_API_KEY", None)
+        tmp = tempfile.mkdtemp()
+        with open(os.path.join(tmp, "tmdb_key.txt"), "w", encoding="utf-8") as f:
+            f.write("abc123\n")
+        try:
+            self.assertEqual(rec.tf.resolve_api_key(tmp), "abc123")
+        finally:
+            if env is not None:
+                os.environ["TMDB_API_KEY"] = env
+
+    def test_details_are_fetched_cached_and_failures_retried(self):
+        cache = os.path.join(tempfile.mkdtemp(), "features_cache.json")
+        calls = []
+
+        def fetch(i, key):
+            calls.append(i)
+            if i == 3 and calls.count(3) == 1:
+                raise OSError("hiccup")
+            return {"original_language": "en", "runtime": 90 + i}
+        a = rec.tf.get_features(range(1, 21), cache, api_key="k", fetch=fetch)
+        self.assertEqual((a[7]["runtime"], a[3]), (97, {}))
+        self.assertEqual(sorted(calls), list(range(1, 21)))
+        b = rec.tf.get_features(range(1, 21), cache, api_key="k", fetch=fetch)
+        self.assertEqual(b[3]["runtime"], 93)
+        self.assertEqual(len(calls), 21)                       # only the failed one again
+
+    def test_model_is_retrained_once_details_arrive(self):
+        a = ([{"id": 1}], [1], [1.0])
+        self.assertNotEqual(rec.data_signature(*a, 0), rec.data_signature(*a, 1))
+
+    def test_fallback_never_offers_dismissed_films(self):
+        mv = lambda i, r: {"id": i, "rating": r}
+        orig = rec.not_interested_ids
+        rec.not_interested_ids = lambda path=None: {2}
+        try:
+            c, src = rec.candidates_for("discover", True, [mv(1, 0), mv(2, 0), mv(3, 0), mv(4, 3)], [{"id": 3}])
+        finally:
+            rec.not_interested_ids = orig
+        self.assertEqual(([m["id"] for m in c], src), ([1], "shortlist"))
+
+
+@unittest.skipUnless(HAS_NUMPY, "NumPy not installed")
+class TestFastTraining(unittest.TestCase):
+    """The fast routes must give the same model as the textbook gradient descent."""
+
+    def setUp(self):
+        import numpy as np
+        rng = np.random.default_rng(0)
+        self.X = np.where(rng.random((40, 150)) < 0.06, rng.random((40, 150)), 0.0)
+        self.X[5] = 0.0                                        # a film with no features at all
+        self.X[:, 9] = 0.0                                     # a feature no film has
+        self.y = (rng.random(40) < 0.6).astype(float)
+        self.w = rng.choice([0.3, 0.5, 1.0], 40)
+        pos, neg = self.y.sum(), (1 - self.y).sum()
+        sw = self.w * np.where(self.y == 1, 40 / (2 * pos), 40 / (2 * neg))
+        self.sw = sw / sw.mean()
+
+    def test_linear(self):
+        import numpy as np
+        mu, sd = self.X.mean(0), self.X.std(0)
+        sd[sd < 1e-8] = 1.0
+        Xb = np.hstack([(self.X - mu) / sd, np.ones((40, 1))])
+        th = np.zeros(151)
+        for _ in range(300):
+            p = 1 / (1 + np.exp(-np.clip(Xb @ th, -30, 30)))
+            g = Xb.T @ ((p - self.y) * self.sw) / 40
+            g[:-1] += th[:-1] / 40
+            th -= 0.5 * g
+        got = rec.train_logreg(self.X, self.y, self.w, iters=300)
+        np.testing.assert_allclose(got["theta"], th, atol=1e-9)
+
+    def test_fm(self):
+        import numpy as np
+        X, X2 = self.X, self.X ** 2
+        V = np.random.default_rng(0).normal(0.0, 0.03, size=(150, 6))
+        wv, b = np.zeros(150), 0.0
+        for _ in range(300):
+            S = X @ V
+            z = b + X @ wv + 0.5 * (S * S - X2 @ (V * V)).sum(1)
+            g = (1 / (1 + np.exp(-np.clip(z, -30, 30))) - self.y) * self.sw / 40
+            gw = X.T @ g + wv / 40
+            gV = X.T @ (g[:, None] * S) - V * (X2.T @ g)[:, None] + 2.0 / 40 * V
+            b -= 0.1 * g.sum(); wv = wv - 0.1 * gw; V = V - 0.1 * gV
+        got = rec.train_fm(X, self.y, self.w, iters=300)
+        np.testing.assert_allclose(got["w"], wv, atol=1e-9)
+        np.testing.assert_allclose(got["V"], V, atol=1e-9)
+        self.assertAlmostEqual(got["b"], b, places=9)
+
+
+@unittest.skipUnless(HAS_NUMPY, "NumPy not installed")
+class TestOneRecommenderRunAtATime(unittest.TestCase):
+    def test_train_and_recommend_together_in_the_packaged_app(self):
+        """In-process runs share argv and stdout; at the same time they used to
+        swap each other's answers ("Couldn't parse the recommender's output")."""
+        import subprocess
+        code = r"""
+import os, sys, json, threading, time
+sys.path[:0] = [ROOT, os.path.join(ROOT, "ml-recommender")]
+import tastebuds as tb, recommend as rec
+def slow(**kw):
+    time.sleep(0.2)
+    return {"train_only": kw["train_only"], "n": kw["n"]}
+rec.run = slow
+out = {}
+def go(name, args): out[name] = tb.run_recommender(args)
+ts = [threading.Thread(target=go, args=a) for a in (("t", ["--train-only"]), ("r", ["--n", "5"]))]
+[t.start() for t in ts]; [t.join() for t in ts]
+print(json.dumps(out))
+""".replace("ROOT", repr(ROOT))
+        env = dict(os.environ, TASTEBUDS_INPROC="1", TASTEBUDS_HOME=tempfile.mkdtemp())
+        r = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=60)
+        out = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(out["t"], [True, {"train_only": True, "n": 15}], r.stderr)
+        self.assertEqual(out["r"], [True, {"train_only": False, "n": 5}])
+
+
+class TestPageText(unittest.TestCase):
+    def test_background_blur_stays_outside_the_panels(self):
+        # Inside a scrolling panel, WebKit (the Mac app) painted the blur over
+        # the panel: tall windows such as Model flashed up and vanished.
+        css = tb.PAGE[:tb.PAGE.index("</style>")]
+        self.assertNotIn(".overlay::before", css)
+        self.assertEqual(css.count("-webkit-backdrop-filter"), 1)
+        self.assertLess(tb.PAGE.index('<div id="dim"></div>'), tb.PAGE.index('class="overlay"'))
+
+    def test_festival_buttons_work_without_a_search(self):
+        import re
+        block = tb.PAGE[tb.PAGE.index("const F_QUICK="):].split(";", 1)[0]
+        rows = re.findall(r"\['([^']+)','([^']+)','(Q\d+)'\]", block)
+        self.assertEqual(len(rows), 9)
+        self.assertEqual(len({r[2] for r in rows}), 9)
+        for short, name, qid in rows:
+            ch = tb.sanitize_channel({"kind": "festival", "name": short, "festival_id": qid,
+                                      "festival_name": name, "level": "shown"})
+            self.assertEqual(ch["festival_id"], qid)
+
+    def test_no_leftover_jargon_or_broken_tooltips(self):
+        for word in ("0-shortlist", "cold start", "factorization machine", "LOWEST fan", "With a floor",
+                     "cross-validation decide", "metadata cache"):
+            self.assertNotIn(word, tb.PAGE)
+
+
+# --------------------------------------------------------------------------
+# Not interested, inside the Not seen list
+# --------------------------------------------------------------------------
+class TestNotInterestedList(DataFolderCase):
+    def test_list_remove_and_undo(self):
+        before = self.files()
+        items = self.call("/api/not-interested")[1]["items"]
+        self.assertEqual([m["id"] for m in items], [666, 555])          # newest first
+        self.assertEqual(items[0]["title"], "Skip Two")
+        d = self.call("/api/wl-remove", {"id": 555, "list": "not-interested"})[1]
+        self.assertEqual(tb.not_interested_ids(), {666})
+        self.call("/api/list-undo", {"undo": d["undo"]})
+        self.assertEqual(self.files(), before)
+        self.assertEqual(self.call("/api/wl-remove", {"id": 11, "list": "movies"})[0], 400)
+        self.assertEqual(self.files(), before)
+
+
+class TestFriendFile(unittest.TestCase):
+    def test_other_json_files_are_refused(self):
+        for junk in ([], {"name": "x"}, {"likes": "all"}, "hello"):
+            with self.assertRaises(ValueError):
+                tb.save_friend(junk)
+
+
+# --------------------------------------------------------------------------
+# Where you watch, for films that don't come from TMDb discover
+# --------------------------------------------------------------------------
+class WhereCase(unittest.TestCase):
+    """Netflix (8) in Austria; even film ids stream there."""
+    KEYS = ("tmdb_get", "load_providers", "PROVIDERS_CACHE_PATH", "FESTIVAL_CACHE_PATH", "_wikidata_get",
+            "_genre_map", "MD_PATH", "WATCHLIST_PATH", "NOT_INTERESTED_PATH")
+
+    def setUp(self):
+        self.saved = {k: getattr(tb, k) for k in self.KEYS}
+        tmp = tempfile.mkdtemp()
+        tb.PROVIDERS_CACHE_PATH = os.path.join(tmp, "ml", "providers_cache.json")
+        tb.FESTIVAL_CACHE_PATH = os.path.join(tmp, "festival_cache.json")
+        tb.MD_PATH, tb.WATCHLIST_PATH, tb.NOT_INTERESTED_PATH = (os.path.join(tmp, n) for n in "abc")
+        tb._genre_map = {18: "Drama"}
+        tb._festival_failed.clear()
+        self.prefs, self.calls = {"region": "AT", "providers": [8]}, []
+        tb.load_providers = lambda: self.prefs
+
+        def fake(path, params=None):
+            self.calls.append(path)
+            m = path.split("/")
+            if path.endswith("/watch/providers"):
+                i = int(m[1])
+                if i == 7:
+                    raise OSError("no answer")
+                return {"results": {"AT": {"flatrate": [{"provider_id": 8 if i % 2 == 0 else 9}]}}}
+            film = lambda i: {"id": i, "title": "F%d" % i, "poster_path": "/p.jpg", "genres": [{"id": 18, "name": "Drama"}],
+                              "release_date": "2020-01-01", "vote_average": 7}
+            if path.endswith("/recommendations"):
+                return {"results": [dict(film(i), genre_ids=[18]) for i in range(1, 11)]}
+            return film(int(m[1]))
+        tb.tmdb_get = fake
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            setattr(tb, k, v)
+
+
+class TestWhereYouWatch(WhereCase):
+    def test_filter_cache_and_doubtful_films(self):
+        self.assertEqual(tb.available_ids(range(1, 9)), {2, 4, 6, 7, 8})     # 7: lookup failed -> kept
+        n = len(self.calls)
+        self.assertEqual(tb.available_ids(range(1, 9)), {2, 4, 6, 7, 8})
+        self.assertEqual(len(self.calls), n + 1)                            # only 7 is asked again
+        self.prefs = {"region": "", "providers": []}
+        self.assertEqual(tb.available_ids([1, 2, 3]), {1, 2, 3})            # off: everything
+        self.assertEqual(len(self.calls), n + 1)
+
+    def test_more_like_a_movie_channels_follow_it(self):
+        out = tb.fetch_channel(tb.sanitize_channel({"kind": "movie", "name": "x", "movie_id": 99}))
+        self.assertEqual({m["id"] for m in out}, {2, 4, 6, 7, 8, 10})
+
+    @unittest.skipUnless(HAS_NUMPY, "NumPy not installed")
+    def test_friends_and_not_seen_films_follow_it(self):
+        saved = rec.rater
+        rec.rater = tb
+        try:
+            c = [{"id": i} for i in range(1, 1001)]
+            out = rec.streamable(c)
+            self.assertTrue(out and all(m["id"] % 2 == 0 or m["id"] == 7 for m in out))
+            self.assertLessEqual(len(self.calls), rec.STREAM_CHECK_CAP)     # never a thousand lookups
+            self.prefs = {"region": "", "providers": []}
+            self.assertEqual(len(rec.streamable(c)), 1000)
+        finally:
+            rec.rater = saved
+
+
+# --------------------------------------------------------------------------
+# Festival channels (Wikidata is simulated)
+# --------------------------------------------------------------------------
+class TestFestivals(WhereCase):
+    def setUp(self):
+        super().setUp()
+        self.asked, self.down, self.broken, self.gate = [], False, (), None
+        self.films = {"wdt:P5072": [2, 5], "wdt:P166": [4], "wdt:P1411": [6]}
+        for d in (tb._festival_failed, tb._festival_empty, tb._festival_jobs):
+            d.clear()
+
+        def wikidata(url, params, timeout=20):
+            if self.gate:
+                self.gate.wait(10)
+            if self.down:
+                raise OSError("unreachable")
+            self.asked.append(params)
+            if url == tb.WIKIDATA_API:
+                return {"search": [
+                    {"id": "Q1", "label": "Sundance", "description": "city in Wyoming"},
+                    {"id": "Q189887", "label": "Sundance Film Festival", "description": "annual film festival"},
+                    {"id": "Q5", "label": "Sundance Special Jury Prize", "description": "film award"}]}
+            q = params["query"]
+            if "SELECT DISTINCT ?e" in q:
+                rows = [{"e": {"value": "http://www.wikidata.org/entity/Q111827709"}}]
+            else:
+                if any(b in q for b in self.broken):
+                    raise OSError("timeout")
+                rows = [{"tmdb": {"value": str(i)}} for k, v in self.films.items() if "?film %s ?e" % k in q for i in v]
+                rows.append({"tmdb": {"value": "junk"}})
+            return {"results": {"bindings": rows}}
+        tb._wikidata_get = wikidata
+        self._sleep, tb.time.sleep = tb.time.sleep, lambda s: None
+        self.ch = {"kind": "festival", "name": "Sundance", "festival_id": "Q189887",
+                   "festival_name": "Sundance Film Festival", "level": "shown"}
+
+    def tearDown(self):
+        if self.gate:
+            self.gate.set()
+        for j in list(tb._festival_jobs.values()):
+            j["done"].wait(10)
+        tb.time.sleep = self._sleep
+        super().tearDown()
+
+    def age(self, **kw):
+        """Pretend the saved list is old."""
+        with open(tb.FESTIVAL_CACHE_PATH, encoding="utf-8") as fh:
+            d = json.load(fh)
+        d["Q189887"].update(kw)
+        with open(tb.FESTIVAL_CACHE_PATH, "w", encoding="utf-8") as fh:
+            json.dump(d, fh)
+
+    def test_search_leaves_out_what_is_not_a_festival(self):
+        self.assertEqual([r["id"] for r in tb.search_festivals("sundance")], ["Q189887", "Q5"])
+
+    def test_levels_include_each_other_and_are_cached(self):
+        f = tb.festival_films("Q189887", "Sundance Film Festival")
+        self.assertEqual((f["shown"], f["nominated"], f["won"]), ([2, 4, 5, 6], [4, 6], [4]))
+        routes = [p["query"] for p in self.asked if "P4947" in p.get("query", "")]
+        self.assertEqual(len(routes), len(tb.FESTIVAL_ROUTES))           # small questions, one per route
+        for q in routes:                                                 # festival, prize, and edition
+            self.assertIn("wd:Q189887 wd:Q5 wd:Q111827709", q)
+        n = len(self.asked)
+        self.assertEqual(tb.festival_films("Q189887"), f)
+        self.assertEqual(len(self.asked), n)
+
+    def test_a_slow_answer_never_blocks_the_page(self):
+        import threading
+        self.gate = threading.Event()                                    # Wikidata takes its time
+        self.assertEqual(tb.festival_status("Q189887", "Sundance Film Festival")["state"], "looking")
+        ch = tb.sanitize_channel(self.ch)
+        with self.assertRaises(tb.FestivalPending):
+            tb.festival_films("Q189887", patience=0.01)
+        saved = tb.load_channels
+        tb.load_channels = lambda: [ch]
+        tb._buffer.clear()
+        try:
+            out = tb.next_candidate()                                    # says so, instead of hanging
+        finally:
+            tb.load_channels = saved
+        self.assertEqual((out["error"], out["detail"]), ("festival", "Sundance Film Festival"))
+        job = tb._festival_jobs["Q189887"]
+        self.gate.set()
+        self.assertTrue(job["done"].wait(10))
+        d = tb.festival_status("Q189887")
+        self.assertEqual((d["state"], d["counts"]["shown"]), ("ready", 4))
+
+    def test_other_channels_dont_wait_for_a_festival(self):
+        import threading
+        self.gate = threading.Event()
+        saved, fetch = tb.load_channels, tb.fetch_channel
+        other = {"kind": "discover", "name": "Comedies", "enabled": True}
+        tb.load_channels = lambda: [dict(self.ch, enabled=True), other]
+        tb._festival_job("Q189887", "x")["waited"] = True
+        tb.fetch_channel = lambda c: [{"id": 987654, "title": "ok"}] if c is other else fetch(c)
+        tb._buffer.clear()
+        try:
+            for _ in range(6):
+                tb._shown_session.discard(987654)
+                self.assertEqual(tb.next_candidate()["id"], 987654)
+        finally:
+            tb.load_channels, tb.fetch_channel = saved, fetch
+            tb._shown_session.discard(987654)
+
+    def test_half_an_answer_is_kept_but_not_for_long(self):
+        self.broken = ("wdt:P1411",)
+        f = tb.festival_films("Q189887", "Sundance Film Festival")
+        self.assertEqual(f["shown"], [2, 4, 5])
+        with open(tb.FESTIVAL_CACHE_PATH, encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["Q189887"]["ttl"], 86400)     # asks again tomorrow
+        # and it never replaces a fuller list
+        self.broken = ()
+        self.age(ts=0)
+        tb.festival_films("Q189887", "Sundance Film Festival")
+        [j["done"].wait(10) for j in list(tb._festival_jobs.values())]
+        self.assertEqual(tb.festival_films("Q189887")["shown"], [2, 4, 5, 6])
+        self.broken = ("wdt:P5072",)
+        self.age(ts=0)
+        tb.festival_films("Q189887")
+        [j["done"].wait(10) for j in list(tb._festival_jobs.values())]
+        self.assertEqual(tb._cached_festival("Q189887")[0]["shown"], [2, 4, 5, 6])
+
+    def test_lists_saved_by_the_first_version_still_count(self):
+        with open(tb.FESTIVAL_CACHE_PATH, "w", encoding="utf-8") as fh:
+            json.dump({"Q189887": {"shown": [1, 2], "nominated": [2], "won": [], "ts": __import__("time").time(),
+                                   "name": "Sundance Film Festival"}}, fh)
+        self.assertEqual(tb.festival_status("Q189887")["counts"], {"shown": 2, "nominated": 1, "won": 0})
+        self.assertEqual(self.asked, [])
+
+    def test_old_list_is_used_when_wikidata_is_down(self):
+        f = tb.festival_films("Q189887", "Sundance Film Festival")
+        self.age(ts=0)
+        self.down = True
+        self.assertEqual(tb.festival_films("Q189887"), f)
+        with self.assertRaises(OSError):
+            tb.festival_films("Q42")
+        self.assertEqual(tb.festival_status("Q42")["state"], "error")
+        self.down = False
+        with self.assertRaises(OSError):                                 # a recent failure fails fast
+            tb.festival_films("Q42")
+        self.assertEqual(tb.festival_status("Q42", retry=True)["state"], "looking")   # Try again really tries
+
+    def test_a_festival_without_films_ends_the_search(self):
+        self.films = {}
+        tb.festival_status("Q189887")
+        [j["done"].wait(10) for j in list(tb._festival_jobs.values())]
+        d = tb.festival_status("Q189887")
+        self.assertEqual((d["state"], d["counts"]["shown"]), ("ready", 0))
+
+    def test_channel_skips_logged_films_and_follows_where_you_watch(self):
+        ch = tb.sanitize_channel(self.ch)
+        self.assertEqual((ch["kind"], ch["festival_id"], ch["level"]), ("festival", "Q189887", "shown"))
+        self.assertEqual({m["id"] for m in tb.fetch_channel(ch)}, {2, 4, 6})      # 5 doesn't stream
+        tb.append_rating({"id": 4, "title": "x"}, 3)
+        out = tb.fetch_channel(ch)
+        self.assertEqual({m["id"] for m in out}, {2, 6})
+        self.assertEqual((out[0]["genres"], out[0]["channel"]), ("Drama", "Sundance"))
+        self.assertEqual(tb.fetch_channel(dict(ch, level="won")), [])
+
+    def test_only_real_wikidata_ids_reach_the_query(self):
+        ch = tb.sanitize_channel(dict(self.ch, festival_id="Q1 } DROP", level="x"))
+        self.assertEqual((ch["festival_id"], ch["level"]), ("", "shown"))
+        self.assertEqual(tb.festival_films("Q1 }")["shown"], [])
+        self.assertEqual(self.asked, [])
+
+
+@unittest.skipUnless(HAS_NUMPY, "NumPy not installed")
+class TestWatchlistsAreAHeadStart(unittest.TestCase):
+    def test_taste_can_overtake_a_watchlist(self):
+        mv = lambda i, g: {"id": i, "title": "M%d" % i, "year": "2000", "genres": g, "link": "", "poster": "", "overview": ""}
+        mine = [dict(mv(1, ["Drama"]), rating=3), dict(mv(2, ["Horror"]), rating=1)]
+        # 10 is on both watchlists but neither of them likes horror; 11 and 12 are on one list
+        friend = {"name": "Anna", "likes": [mv(3, ["Drama"])], "dislikes": [mv(4, ["Horror"])],
+                  "watchlist": [mv(10, ["Horror"]), mv(12, ["Drama", "Comedy"])], "seen": []}
+        keys = ("load_movies", "load_watchlist", "load_friends", "not_interested_ids", "MODEL_PATH")
+        saved = {k: getattr(rec, k) for k in keys}
+        feats = rec.tf.get_features
+        try:
+            rec.load_movies = lambda path=None: mine
+            rec.load_watchlist = lambda path=None: [mv(10, ["Horror"]), mv(11, ["Drama"])]
+            rec.load_friends = lambda: [friend]
+            rec.not_interested_ids = lambda path=None: set()
+            rec.tf.get_features = lambda ids, cache, api_key=None, allow_network=True: {i: {} for i in ids}
+            rec.MODEL_PATH = os.path.join(tempfile.mkdtemp(), "none.json")
+            for how in rec.COMBINE_OPS:
+                ids = [p["id"] for p in rec.movie_night(["Anna"], n=10, offline=True, combine=how)["picks"]]
+                self.assertEqual((ids[0], ids[-1]), (11, 10), how)       # used to be 10 first, always
+        finally:
+            for k, v in saved.items():
+                setattr(rec, k, v)
+            rec.tf.get_features = feats
 
 
 if __name__ == "__main__":

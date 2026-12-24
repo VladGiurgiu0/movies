@@ -66,16 +66,22 @@ python3 recommend.py --train-only    # just train + report metrics
 python3 recommend.py --offline       # only cached metadata / md fields
 ```
 
-The first run fetches TMDb metadata for your films (needs `../tmdb_key.txt` or
-`$TMDB_API_KEY`) and caches it to `features_cache.json`; later runs are faster.
+The first run fetches TMDb metadata for your films (needs `tmdb_key.txt` in your
+data folder, or `$TMDB_API_KEY`), several at a time, and caches it to
+`features_cache.json`; later runs only look up new films.
 Recommendations dedupe against `movies.md`, `watchlist.md`, and
 `not-interested.md`, so you never see something you've already rated, saved, or
 marked Not interested.
 
 ## On-device inference
 
-- **Training on your laptop** is trivial — the model is tiny and pure NumPy, so it
-  trains in well under a second on a modern laptop with no GPU or special build.
+- **Training on your laptop** takes a few seconds with a few hundred ratings, in
+  pure NumPy, with no GPU or special build. That covers 12 fits: 5 folds plus the
+  final model, for both kinds. Two shortcuts make it fast without changing the
+  result (the tests compare them with the textbook updates). The linear model has
+  far more features than films, so its gradient descent runs on the n × n matrix
+  of film-to-film products instead of the full table. The factorization machine
+  visits only the non-zero entries, under 1% of the table.
 - **On-device inference (iPhone/Mac)** via Core ML: the trained model is just
   weights + bias + standardization, which maps exactly onto a Core ML linear
   classifier — fold the standardization into the weights and a Swift app can run

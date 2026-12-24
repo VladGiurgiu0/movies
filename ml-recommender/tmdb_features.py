@@ -12,19 +12,29 @@ network access.
 
 import os
 import json
+import time
+import tempfile
+import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 TMDB_API = "https://api.themoviedb.org/3"
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)  # the movies/ folder
 
 
-def resolve_api_key():
+FETCH_WORKERS = 6    # films looked up at the same time (TMDb allows about 40 requests a second)
+
+
+def resolve_api_key(data_root=None):
+    """The TMDb key: the environment variable, else tmdb_key.txt in the data
+    folder (where the app saves it), else one sitting next to the code."""
     key = os.environ.get("TMDB_API_KEY", "").strip()
     if key:
         return key
-    for p in (os.path.join(ROOT, "tmdb_key.txt"), os.path.join(HERE, "tmdb_key.txt")):
+    folders = ([data_root] if data_root else []) + [ROOT, HERE]
+    for p in (os.path.join(d, "tmdb_key.txt") for d in folders):
         if os.path.exists(p):
             with open(p, "r", encoding="utf-8") as f:
                 return f.read().strip()
@@ -36,8 +46,36 @@ def _http_fetch(movie_id, api_key):
     params = {"api_key": api_key, "append_to_response": "keywords,credits", "language": "en-US"}
     url = f"{TMDB_API}/movie/{movie_id}?" + urllib.parse.urlencode(params)
     req = urllib.request.Request(url, headers={"User-Agent": "ml-recommender/1.0"})
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            if e.code != 429 or attempt == 3:    # 429 = "slow down": wait, then retry
+                raise
+            time.sleep(1.0 + attempt)
+
+
+def _write_cache(path, cache):
+    """Write atomically, so a crash or a second reader never sees half a file."""
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".tmp_", suffix=".swap")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(cache, f, ensure_ascii=False, indent=0)
+        for i in range(8):            # Windows can lock the target for a moment
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if i == 7:
+                    raise
+                time.sleep(0.05 * (i + 1))
+    except Exception:
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+        raise
 
 
 def normalize(raw):
@@ -76,16 +114,16 @@ def get_features(ids, cache_path, api_key=None, allow_network=True, fetch=None):
 
     todo = [i for i in ids if needs(i)]
     if todo and allow_network and api_key:
-        attempted = 0
-        for i in todo:
+        def look_up(i):
             try:
-                cache[str(i)] = normalize(fetch(i, api_key))
+                return normalize(fetch(i, api_key))
             except Exception:
-                cache[str(i)] = {"_error": True}  # mark failed; retried on a later run
-            attempted += 1
-        if attempted:
-            with open(cache_path, "w", encoding="utf-8") as f:
-                json.dump(cache, f, ensure_ascii=False, indent=0)
+                return {"_error": True}          # mark failed; retried on a later run
+
+        with ThreadPoolExecutor(max_workers=FETCH_WORKERS) as pool:
+            for i, entry in zip(todo, pool.map(look_up, todo)):
+                cache[str(i)] = entry
+        _write_cache(cache_path, cache)
 
     # strip failure markers so callers just see "no metadata"
     return {int(k): ({} if (isinstance(v, dict) and v.get("_error")) else v) for k, v in cache.items()}

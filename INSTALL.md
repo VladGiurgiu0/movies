@@ -74,11 +74,12 @@ Next time, start it from the Start menu (or the desktop icon, if you chose one).
 
 - **Your data** is plain files in a folder called `Tastebuds` in your home
   folder. **About → Open data folder** shows it. Back it up like any folder.
-- **Updating:** download the new version and install it the same way. Your
-  ratings stay where they are.
+- **Updating:** click **About**, then **Check for updates**, and follow the steps.
+  (Version 1.0.2 or older: download the new version once and install it the same
+  way as the first time.) Your ratings stay where they are.
 - **Uninstalling:** Mac, drag Tastebuds from Applications to the Trash.
   Windows, **Settings → Apps → Tastebuds → Uninstall**. Neither deletes your
   ratings folder.
-- **On your phone:** click **Pair a phone**, then **Turn on pairing**, and scan
+- **On your phone:** click the phone button at the top right, then **Turn on pairing**, and scan
   the code. If your computer asks whether Tastebuds may accept incoming
   connections, choose **Allow**. Phone and computer must be on the same Wi-Fi.

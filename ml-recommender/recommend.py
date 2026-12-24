@@ -88,6 +88,7 @@ IMG_BASE = "https://image.tmdb.org/t/p/w500"
 
 MIN_POS_FOR_MODEL = 8
 MIN_NEG_FOR_MODEL = 5
+MIN_AUC = 0.58  # below this the model barely beats a coin flip: rank by similarity instead
 POOL_CAP = 40  # how many fresh discover candidates to score
 
 
@@ -273,7 +274,7 @@ def train_logreg(X, y, w=None, l2=1.0, iters=4000, lr=0.5, class_balance=True):
     mu = X.mean(0); sd = X.std(0); sd[sd < 1e-8] = 1.0
     Xs = (X - mu) / sd
     n, d = Xs.shape
-    Xb = np.hstack([Xs, np.ones((n, 1))])
+    Xb = np.hstack([Xs, np.ones((n, 1))]) if d <= n else None
     theta = np.zeros(d + 1)
     w = np.ones(n) if w is None else np.asarray(w, float).copy()
     if class_balance:                       # so the minority class isn't drowned out
@@ -281,11 +282,29 @@ def train_logreg(X, y, w=None, l2=1.0, iters=4000, lr=0.5, class_balance=True):
         if pos > 0 and neg > 0:
             w = w * np.where(y == 1, (pos + neg) / (2.0 * pos), (pos + neg) / (2.0 * neg))
     w = w / w.mean()
-    for _ in range(iters):
-        p = 1.0 / (1.0 + np.exp(-np.clip(Xb @ theta, -30, 30)))
-        grad = Xb.T @ ((p - y) * w) / n
-        grad[:-1] += (l2 / n) * theta[:-1]
-        theta -= lr * grad
+    if d <= n:
+        for _ in range(iters):
+            p = 1.0 / (1.0 + np.exp(-np.clip(Xb @ theta, -30, 30)))
+            grad = Xb.T @ ((p - y) * w) / n
+            grad[:-1] += (l2 / n) * theta[:-1]
+            theta -= lr * grad
+    else:
+        # Far more features than films (the usual case: hundreds of films,
+        # thousands of keywords and names). Starting from zero, every gradient
+        # step keeps theta a weighted sum of the films, theta = Xs' a, so the
+        # very same descent can run on the n numbers in `a` and the n x n
+        # matrix K = Xs Xs' instead of the full n x d table. Same model, a
+        # fraction of the work.
+        K = Xs @ Xs.T
+        a = np.zeros(n); b = 0.0
+        shrink = 1.0 - lr * l2 / n
+        for _ in range(iters):
+            p = 1.0 / (1.0 + np.exp(-np.clip(K @ a + b, -30, 30)))
+            g = (p - y) * w / n
+            a = shrink * a - lr * g
+            b -= lr * g.sum()
+        theta[:-1] = Xs.T @ a
+        theta[-1] = b
     return {"theta": theta.tolist(), "mu": mu.tolist(), "sd": sd.tolist()}
 
 
@@ -327,7 +346,18 @@ def train_fm(X, y, w=None, k=FM_K, l2_w=1.0, l2_v=2.0, iters=2000, lr=0.1,
         if pos > 0 and neg > 0:
             sw = sw * np.where(y == 1, (pos + neg) / (2.0 * pos), (pos + neg) / (2.0 * neg))
     sw = sw / sw.mean()
-    X2 = X * X
+    # A film has about 20 features out of thousands, so X is almost all zeros.
+    # Every product below visits only the non-zero entries (sorted once by film
+    # and once by feature); the updates are the same as with the full table.
+    ri, ci = np.nonzero(X)                  # sorted by film
+    val = X[ri, ci]; val2 = val * val
+    film_starts = np.flatnonzero(np.r_[True, ri[1:] != ri[:-1]]) if len(ri) else ri
+    films = ri[film_starts]
+    by_feat = np.argsort(ci, kind="stable")  # sorted by feature
+    fr = ri[by_feat]; fval = val[by_feat]; fval2 = val2[by_feat]
+    fc = ci[by_feat]
+    feat_starts = np.flatnonzero(np.r_[True, fc[1:] != fc[:-1]]) if len(fc) else fc
+    feats = fc[feat_starts]
     for attempt in range(3):                # halve the step and retry on divergence
         rng = np.random.default_rng(seed + attempt)
         wv = np.zeros(d); b = 0.0
@@ -335,15 +365,25 @@ def train_fm(X, y, w=None, k=FM_K, l2_w=1.0, l2_v=2.0, iters=2000, lr=0.1,
         step = lr / (2 ** attempt)
         ok = True
         for _ in range(iters):
-            S1 = X @ V                                                # n x k
-            z = b + X @ wv + 0.5 * (S1 * S1 - X2 @ (V * V)).sum(axis=1)
+            Vr = V[ci] * val[:, None]                                 # nnz x k
+            S1 = np.zeros((n, k)); z = np.full(n, b)
+            if len(films):
+                S1[films] = np.add.reduceat(Vr, film_starts, axis=0)  # X V, n x k
+                z[films] += np.add.reduceat(
+                    wv[ci] * val - 0.5 * np.einsum("ij,ij->i", Vr, Vr), film_starts)
+            z += 0.5 * np.einsum("ij,ij->i", S1, S1)
             if not np.isfinite(z).all():
                 ok = False
                 break
             p = 1.0 / (1.0 + np.exp(-np.clip(z, -30, 30)))
             g = (p - y) * sw / n
-            grad_w = X.T @ g + (l2_w / n) * wv
-            grad_V = X.T @ (g[:, None] * S1) - V * (X2.T @ g)[:, None] + (l2_v / n) * V
+            grad_w = (l2_w / n) * wv
+            grad_V = (l2_v / n) * V
+            if len(feats):
+                gr = g[fr] * fval
+                grad_w[feats] += np.add.reduceat(gr, feat_starts)     # X' g
+                grad_V[feats] += (np.add.reduceat(gr[:, None] * S1[fr], feat_starts, axis=0)
+                                  - V[feats] * np.add.reduceat(g[fr] * fval2, feat_starts)[:, None])
             b -= step * float(g.sum())
             wv -= step * grad_w
             V -= step * grad_V
@@ -507,6 +547,29 @@ def discover_pool(exclude_ids, cap=POOL_CAP):
     return list(pool.values())[:cap]
 
 
+STREAM_CHECK_CAP = 120   # how many films to look up when the streaming filter needs asking film by film
+
+
+def _where_filter():
+    """Is "Where you watch" switched on?"""
+    try:
+        prefs = rater.load_providers() or {}
+        return bool(prefs.get("region") and prefs.get("providers"))
+    except Exception:
+        return False
+
+
+def streamable(cands):
+    """"Where you watch" for candidates that didn't come through a channel (your
+    Not seen list, a friend's favorites): a random selection, checked film by
+    film, so a long list doesn't mean a thousand lookups."""
+    if not cands or not _where_filter():
+        return cands
+    some = random.sample(cands, min(len(cands), STREAM_CHECK_CAP))
+    keep = rater.available_ids([m["id"] for m in some])
+    return [m for m in some if m["id"] in keep]
+
+
 def candidates_for(source, offline, movies, watchlist, extra_exclude=None):
     # Exclude only films you've SEEN (rated 1/2/3), plus watchlist and not-interested.
     # "Not seen" (0) films are intentionally NOT excluded, so they can be
@@ -520,7 +583,7 @@ def candidates_for(source, offline, movies, watchlist, extra_exclude=None):
         pool = discover_pool(exclude)
         if pool:
             return pool, "discover"
-    return [m for m in movies if m["rating"] == 0 and m["id"] not in extra], "shortlist"
+    return [m for m in movies if m["rating"] == 0 and m["id"] not in exclude], "shortlist"
 
 
 def load_friends():
@@ -668,13 +731,16 @@ def _atomic_write(path, text):
 MODEL_VERSION = "v1"   # bump when featurization / model code changes -> invalidates cached models
 
 
-def data_signature(train, y, w):
+def data_signature(train, y, w, n_details=None):
     """Stable hash of the labelled, weighted training set (plus a code version), so a
     cached model is reused only when your ratings, the weights, and the pipeline are
-    all unchanged."""
+    all unchanged. n_details = how many of those films have TMDb details: a model
+    trained before the details arrived is retrained once they have."""
     key = MODEL_VERSION + "|" + ";".join(
         "%d:%d:%.3f" % (m["id"], l, ww)
         for m, l, ww in sorted(zip(train, y, w), key=lambda t: t[0]["id"]))
+    if n_details is not None:
+        key += "|details:%d" % n_details
     return hashlib.md5(key.encode("utf-8")).hexdigest()
 
 
@@ -712,9 +778,11 @@ def run(n=15, source="discover", offline=False, train_only=False, explore=0.0,
             candidates, cand_source = friend_candidates(movies, watchlist, profile, exclude_ids)
         else:
             candidates, cand_source = candidates_for(source, offline, movies, watchlist, exclude_ids)
+        if not offline and (is_friend or cand_source == "shortlist"):
+            candidates = streamable(candidates)
 
     all_ids = sorted({m["id"] for m in train} | {m["id"] for m in candidates})
-    api_key = tf.resolve_api_key()
+    api_key = tf.resolve_api_key(DATA_ROOT)
     metas = tf.get_features(all_ids, CACHE, api_key=api_key, allow_network=not offline)
     enriched = sum(1 for i in all_ids if metas.get(i, {}).get("keywords"))
 
@@ -731,7 +799,7 @@ def run(n=15, source="discover", offline=False, train_only=False, explore=0.0,
 
     scores = None; why = {}
     if use_model:
-        sig = data_signature(train, y, w)
+        sig = data_signature(train, y, w, sum(1 for m in train if metas.get(m["id"])))
         cached = None if train_only else load_cached_model(sig)
         model = model_of_kind(cached, model_pref) if cached is not None else None
         if model is not None:
@@ -799,7 +867,7 @@ def run(n=15, source="discover", offline=False, train_only=False, explore=0.0,
         cv_auc = result["cv"]["auc"] if result["cv"] else None
 
         if candidates:
-            if cv_auc is not None and cv_auc >= 0.58:
+            if cv_auc is not None and cv_auc >= MIN_AUC:
                 # model is beating chance -> use it to rank
                 vec2 = Vectorizer(vocab)
                 cfe = [featurize(m, metas) for m in candidates]
@@ -818,24 +886,28 @@ def run(n=15, source="discover", offline=False, train_only=False, explore=0.0,
                                                   [featurize(m, metas) for m in disliked])
                 for i, m in enumerate(candidates):
                     if nearest is not None:
-                        why[m["id"]] = "similar to films like " + liked[int(nearest[i])]["title"]
+                        why[m["id"]] = "similar to " + liked[int(nearest[i])]["title"] + ", which you liked"
                 result["mode"] = "similarity"
-                result["message"] = ("The trained model isn't beating chance yet (too few 'not-liked' "
-                                     "ratings), so these are ranked by similarity to films you liked.")
+                result["message"] = ("Still learning your taste, so these are films similar to ones "
+                                     "you liked. Rating films you didn't enjoy helps the most.")
     else:
         liked = [m for m, l in zip(train, y) if l == 1]
         disliked = [m for m, l in zip(train, y) if l == 0]
         if train_only:
             if model_pref == "similarity" and enough:
-                result["message"] = "Similarity mode — your choice in the Model panel."
+                result["message"] = ("You chose Similarity, so there is nothing to train. Tastebuds "
+                                     "suggests films similar to the ones you liked.")
                 return result
             need = []
-            if n_pos < MIN_POS_FOR_MODEL: need.append(f"{MIN_POS_FOR_MODEL - n_pos} more liked")
-            if n_neg < MIN_NEG_FOR_MODEL: need.append(f"{MIN_NEG_FOR_MODEL - n_neg} more not-liked")
-            result["message"] = "Similarity mode (cold start). To train a model, rate " + " and ".join(need) + "."
+            if n_pos < MIN_POS_FOR_MODEL:
+                need.append(f"{MIN_POS_FOR_MODEL - n_pos} more you liked")
+            if n_neg < MIN_NEG_FOR_MODEL:
+                need.append(f"{MIN_NEG_FOR_MODEL - n_neg} more you didn't (Disliked or Indifferent)")
+            result["message"] = ("Not enough ratings to learn from yet. Rate " + " and ".join(need) +
+                                 ". Until then, Tastebuds suggests films similar to the ones you liked.")
             return result
         if not liked and not is_friend:
-            result["message"] = "Rate at least one Liked (3) film to seed recommendations."
+            result["message"] = "Mark at least one film as Liked to get recommendations."
             return result
         if candidates:
             if liked:
@@ -844,7 +916,7 @@ def run(n=15, source="discover", offline=False, train_only=False, explore=0.0,
                                                   [featurize(m, metas) for m in disliked])
                 for i, m in enumerate(candidates):
                     if nearest is not None:
-                        why[m["id"]] = "similar to: " + liked[int(nearest[i])]["title"]
+                        why[m["id"]] = "similar to " + liked[int(nearest[i])]["title"] + ", which you liked"
             else:
                 # friend mode with no ratings yet — present the friend's picks in order
                 scores = np.arange(len(candidates), 0, -1, dtype=float)
@@ -856,15 +928,18 @@ def run(n=15, source="discover", offline=False, train_only=False, explore=0.0,
 
     if train_only:
         if not result["message"]:
-            result["message"] = "Model trained."
+            result["message"] = ("Done. Your recommendations now use what Tastebuds learned."
+                                 if result["cv"] and result["cv"]["auc"] >= MIN_AUC else
+                                 "Tastebuds can't predict your taste reliably yet, so for now it suggests "
+                                 "films similar to ones you liked.")
         if use_model and n_neg < 10:
-            result["message"] += (" Note: only %d 'not-liked' ratings, so accuracy is "
-                                  "limited — rate more Indifferent/Disliked films to sharpen it." % n_neg)
+            result["message"] += (" You have only %d films marked Indifferent or Disliked. Rating more "
+                                  "of those makes recommendations better." % n_neg)
         return result
 
     if scores is None or not len(candidates):
-        result["message"] = ("No friend picks to show — import a friend's likes, or you've seen them all."
-                             if is_friend else "No candidates to recommend right now.")
+        result["message"] = ("Nothing to suggest from this friend: you've logged their favorites already, "
+                             "or you can't stream the rest." if is_friend else "No recommendations right now.")
         return result
 
     order = rank_with_explore(scores, n, explore)
@@ -909,10 +984,6 @@ def run(n=15, source="discover", offline=False, train_only=False, explore=0.0,
 # MINIMUM over participants: least misery (O'Connor et al., PolyLens 2001).
 # Nobody's evening gets sacrificed for the mean.
 # --------------------------------------------------------------------------
-PROVIDERS_CACHE = os.path.join(CACHE_DIR, "providers_cache.json")
-PROVIDERS_TTL = 7 * 86400   # availability moves slowly; re-check weekly
-
-
 def _rank01(scores):
     """Percentile ranks in [0,1] (ties averaged) — puts every participant's
     scores on a common scale before group aggregation."""
@@ -936,6 +1007,7 @@ def _person_scores(person, cand_feats, metas):
     else similarity to their likes/dislikes (reason = the nearest liked film).
     Returns (scores, how, whys)."""
     n = len(cand_feats)
+    who = "you" if person.get("name") == "You" else "they"
     mdl = person.get("model")
     if isinstance(mdl, dict) and str(mdl.get("schema")) == MODEL_VERSION:
         try:
@@ -948,8 +1020,8 @@ def _person_scores(person, cand_feats, metas):
             for i in range(n):
                 pairs = [(nm, c) for nm, c in zip(vocab, Xs[i] * theta) if "=" in nm and c > 0]
                 pairs.sort(key=lambda t: -t[1])
-                whys.append(("likes " + humanize_why([nm for nm, _ in pairs[:3]]))
-                            if pairs else "nothing here their model loves")
+                whys.append(("because of " + humanize_why([nm for nm, _ in pairs[:3]]))
+                            if pairs else "nothing that stands out")
             return sc, "model", whys
         except Exception:
             pass
@@ -961,8 +1033,8 @@ def _person_scores(person, cand_feats, metas):
         whys = []
         for i in range(n):
             t = titles[int(nearest[i])] if nearest is not None and titles else ""
-            whys.append(("similar to " + t + ", which they liked") if t
-                        else "similar to their liked films")
+            whys.append(("similar to " + t + ", which " + who + " liked") if t
+                        else "similar to films " + who + " liked")
         return np.asarray(sc, float), "similarity", whys
     return np.zeros(n), "none", ["no taste data yet"] * n
 
@@ -992,40 +1064,6 @@ def _own_participant(movies, model_pref="auto"):
     return person
 
 
-def _available_ids(ids, region, providers):
-    """Subset of ids streamable (flatrate) on the given providers in the given
-    region — the same semantics as the discover filter. Cached for a week; on a
-    failed lookup the film is kept (better a maybe than a wrongly dropped pick)."""
-    try:
-        with open(PROVIDERS_CACHE, "r", encoding="utf-8") as f:
-            cache = json.load(f)
-    except Exception:
-        cache = {}
-    now = time.time()
-    out, dirty = set(), False
-    for mid in ids:
-        key = "%d:%s" % (mid, region)
-        ent = cache.get(key)
-        if not isinstance(ent, dict) or now - ent.get("ts", 0) > PROVIDERS_TTL:
-            try:
-                d = rater.tmdb_get("movie/%d/watch/providers" % mid, {}) or {}
-                flat = [p.get("provider_id") for p in
-                        (((d.get("results") or {}).get(region) or {}).get("flatrate") or [])]
-                ent = {"ts": now, "flatrate": [int(x) for x in flat if x is not None]}
-                cache[key] = ent; dirty = True
-            except Exception:
-                out.add(mid)      # unknown -> keep, don't cache
-                continue
-        if set(ent.get("flatrate") or []) & providers:
-            out.add(mid)
-    if dirty:
-        try:
-            _atomic_write(PROVIDERS_CACHE, json.dumps(cache))
-        except Exception:
-            pass
-    return out
-
-
 # How the group combines individual scores. All three operate on the same
 # rank-normalized score matrix; they are the strategies people naturally use
 # when deciding for their own groups (Masthoff 2015), and the empirically best
@@ -1034,6 +1072,7 @@ def _available_ids(ids, region, providers):
 #   average       — the mean (crowd pleaser)
 #   avg_no_misery — the mean, but films below anyone's floor sink to the back
 COMBINE_OPS = ("least_misery", "average", "avg_no_misery")
+LIST_BONUS = 0.25     # head start for a film on everyone's watchlist (half of it for half the lists)
 MISERY_FLOOR = 0.25   # avg_no_misery: a film under this percentile for anyone is floored
 
 
@@ -1079,16 +1118,10 @@ def movie_night(party, n=8, offline=False, combine="least_misery", model_pref="a
             onlists.setdefault(mid, set()).add(pname)
 
     # where-to-watch filter (yours — you're all in the same room)
-    if not offline and rater is not None and cand:
-        try:
-            prefs = rater.load_providers() or {}
-        except Exception:
-            prefs = {}
-        region = prefs.get("region"); provs = {int(x) for x in (prefs.get("providers") or [])}
-        if region and provs:
-            keep = _available_ids(sorted(cand), region, provs)
-            cand = {i: m for i, m in cand.items() if i in keep}
-            result["filtered_by_providers"] = True
+    if not offline and cand and _where_filter():
+        keep = rater.available_ids(sorted(cand))
+        cand = {i: m for i, m in cand.items() if i in keep}
+        result["filtered_by_providers"] = True
 
     pool = list(cand.values())
     tier_of = {m["id"]: k - len(onlists[m["id"]]) for m in pool}   # 0 = on everyone's list
@@ -1111,7 +1144,7 @@ def movie_night(party, n=8, offline=False, combine="least_misery", model_pref="a
         if not (isinstance(mdl, dict) and str(mdl.get("schema")) == MODEL_VERSION):
             need |= {m["id"] for m in (p.get("likes") or [])}
             need |= {m["id"] for m in (p.get("dislikes") or [])}
-    metas = tf.get_features(sorted(need), CACHE, api_key=tf.resolve_api_key(),
+    metas = tf.get_features(sorted(need), CACHE, api_key=tf.resolve_api_key(DATA_ROOT),
                             allow_network=not offline)
     cand_feats = [featurize(m, metas) for m in pool]
     rows, whys_all = [], []
@@ -1131,7 +1164,12 @@ def movie_night(party, n=8, offline=False, combine="least_misery", model_pref="a
         group = P.min(axis=0)               # least misery
     weakest = P.argmin(axis=0)
 
-    order = sorted(range(len(pool)), key=lambda i: (tier_of[pool[i]["id"]], -group[i]))
+    # Wanting to see a film counts, but taste decides: being on watchlists gives
+    # a head start worth a quarter of the scale at most, so the group's rule
+    # ("How to decide") can overtake it.
+    lists = np.array([len(onlists.get(m["id"], ())) / k for m in pool])
+    final = group + LIST_BONUS * lists
+    order = sorted(range(len(pool)), key=lambda i: (-final[i], tier_of[pool[i]["id"]]))
     for i in order[:n]:
         m = dict(pool[i])
         mid = m["id"]

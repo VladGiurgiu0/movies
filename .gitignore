@@ -1,5 +1,6 @@
 # --- Secrets: never commit your API key ---
 tmdb_key.txt
+*tastebuds.json
 .env
 lan_token.txt
 pairing.json
@@ -21,6 +22,7 @@ not-interested.md
 dismissed.md
 director_cache.json
 poster_cache.json
+festival_cache.json
 channels.json
 friend.json
 friends.json

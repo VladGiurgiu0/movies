@@ -26,7 +26,7 @@ ONE-TIME SETUP  (about 2 minutes, free)
     2. Go to https://www.themoviedb.org/settings/api and request an
        "API Key (Developer)". Approval is instant.
     3. Put the "API Key (v3 auth)" in EITHER:
-         a) a file called  tmdb_key.txt  next to this script, OR
+         a) a file called  tmdb_key.txt  in your data folder (~/Tastebuds), OR
          b) an env var:  export TMDB_API_KEY=your_key_here
 
 HOW TO RUN
@@ -41,17 +41,21 @@ No third-party packages required. Python 3.8+.
 """
 
 import os
+import re
 import sys
 import json
 import random
+import hashlib
 import secrets
 import tempfile
 import subprocess
 import threading
+import time
 import webbrowser
 import urllib.parse
 import urllib.request
 import urllib.error
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -80,7 +84,7 @@ _ensure_ca_certs()   # before the first HTTPS request (recommender included)
 # --------------------------------------------------------------------------
 # Config / paths
 # --------------------------------------------------------------------------
-VERSION = "1.0.2"   # bump together with the release tag (v1.0.0 -> builds the downloads)
+VERSION = "1.1.0"   # bump together with the release tag (v1.0.0 -> builds the downloads)
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))   # where the CODE lives
 # Where the DATA lives — one rule everywhere (terminal, app, recommender):
 #   1. an explicit TASTEBUDS_HOME always wins;
@@ -107,6 +111,8 @@ POSTER_CACHE_PATH = os.path.join(DATA_DIR, "poster_cache.json")   # cached poste
 FRIENDS_PATH = os.path.join(DATA_DIR, "friends.json")   # multi-friend list [{name, likes}]
 FRIEND_PATH = os.path.join(DATA_DIR, "friend.json")     # legacy single-friend file (migrated on read)
 PROVIDERS_PATH = os.path.join(DATA_DIR, "providers.json")  # {region, providers:[ids]} streaming filter
+PROVIDERS_CACHE_PATH = os.path.join(ML_DATA_DIR, "providers_cache.json")  # where each film streams (kept a week)
+FESTIVAL_CACHE_PATH = os.path.join(DATA_DIR, "festival_cache.json")       # films per festival (kept a month)
 KEY_PATH = os.path.join(DATA_DIR, "tmdb_key.txt")          # where a pasted TMDb key is stored
 WEIGHTS_PATH = os.path.join(DATA_DIR, "model_weights.json")  # per-reaction training weights
 TABLE_END_MARKER = "<!-- TABLE-END -->"
@@ -254,13 +260,17 @@ def _numf(v, default):
         return default
 
 
+FESTIVAL_LEVELS = ("shown", "nominated", "won")   # each one includes the next
+
+
 def sanitize_channel(c):
-    # A channel is one of three kinds:
+    # A channel is one of four kinds:
     #   "discover" - genres + keywords + style (the original; also covers Genre-only
     #                and Keyword-only channels). Legacy channels (no "kind") map here.
     #   "person"   - films a person was cast OR crew on (TMDb with_people).
     #   "movie"    - TMDb "more like this" neighbours of a seed film.
-    kind = c.get("kind") if c.get("kind") in ("discover", "person", "movie") else "discover"
+    #   "festival" - films shown, nominated, or awarded at a festival (Wikidata).
+    kind = c.get("kind") if c.get("kind") in ("discover", "person", "movie", "festival") else "discover"
     style = c.get("style") if c.get("style") in STYLES else None
     preset = STYLES.get(style, {})
     out = {
@@ -278,6 +288,11 @@ def sanitize_channel(c):
     elif kind == "movie":
         out["movie_id"] = _num(c.get("movie_id"), 0)
         out["movie_title"] = str(c.get("movie_title", "")).strip()[:120]
+    elif kind == "festival":
+        fid = str(c.get("festival_id") or "")
+        out["festival_id"] = fid if re.match(r"Q\d+$", fid) else ""
+        out["festival_name"] = str(c.get("festival_name", "")).strip()[:120]
+        out["level"] = c.get("level") if c.get("level") in FESTIVAL_LEVELS else "shown"
     else:
         genres = c.get("genres", [])
         keywords = c.get("keywords", [])
@@ -313,8 +328,14 @@ def tmdb_get(path, params):
     params["api_key"] = API_KEY
     url = f"{TMDB_API}/{path}?" + urllib.parse.urlencode(params)
     req = urllib.request.Request(url, headers={"User-Agent": "tastebuds/1.0"})
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            if e.code != 429 or attempt == 2:      # 429 = "slow down": wait, then retry
+                raise
+            time.sleep(1.0 + attempt)
 
 
 _genre_map = None
@@ -349,7 +370,8 @@ def _movie_from_tmdb(m):
         return None
     gm = genre_map()
     year = (m.get("release_date") or "")[:4]
-    genres = ", ".join(gm.get(gid, "") for gid in m.get("genre_ids", []) if gm.get(gid))
+    ids = m["genre_ids"] if "genre_ids" in m else [g.get("id") for g in m.get("genres") or []]
+    genres = ", ".join(gm.get(gid, "") for gid in ids if gm.get(gid))
     return {
         "id": m["id"],
         "title": m.get("title") or m.get("original_title") or "Untitled",
@@ -368,6 +390,8 @@ def fetch_channel(channel):
     'person' and 'discover' both use discover/movie with different filters."""
     if channel.get("kind") == "movie":
         return _fetch_movie_seed(channel)
+    if channel.get("kind") == "festival":
+        return _fetch_festival(channel)
 
     params = {
         "language": LANGUAGE,
@@ -419,7 +443,7 @@ def fetch_channel(channel):
 def _fetch_movie_seed(channel):
     """Candidates = TMDb's neighbours of a seed film (its 'recommendations', then
     'similar' as a fallback). That endpoint takes no discover filters, so the
-    streaming filter and quality floor don't apply here; the model ranks what
+    streaming filter is applied afterwards, film by film; the model ranks what
     comes back."""
     mid = channel.get("movie_id")
     if not mid:
@@ -442,7 +466,303 @@ def _fetch_movie_seed(channel):
                 out.append(mv)
         if out:
             break
+    keep = available_ids([m["id"] for m in out])
+    out = [m for m in out if m["id"] in keep]
     random.shuffle(out)
+    return out
+
+
+# --------------------------------------------------------------------------
+# Festivals and awards
+#
+# TMDb shows awards on its website but doesn't offer them to apps yet, so these
+# channels ask Wikidata, the free database behind Wikipedia: no key, no account.
+# Wikidata knows which films were shown, nominated, or awarded at a festival,
+# and stores each film's TMDb id; everything else about the film then comes from
+# TMDb as usual. The list of films is kept for a month (festival_cache.json).
+# --------------------------------------------------------------------------
+WIKIDATA_API = "https://www.wikidata.org/w/api.php"
+WIKIDATA_QUERY = "https://query.wikidata.org/sparql"
+FESTIVAL_TTL = 30 * 86400
+FESTIVAL_RETRY = 600         # after a failed lookup, don't make every card wait for the next one
+FESTIVAL_PATIENCE = 20       # seconds a card waits for a first lookup before saying "still looking"
+_festival_lock = threading.Lock()
+_festival_failed = {}        # festival id -> when Wikidata last didn't answer
+_festival_empty = {}         # festival id -> when Wikidata last knew no films for it
+_festival_jobs = {}          # festival id -> {"done": Event, "found": n, "waited": bool}
+
+
+class FestivalPending(Exception):
+    """The films of this festival are still being looked up."""
+
+
+LOG = lambda msg: None       # app/launch.py points this at app.log
+
+
+def _wikidata_get(url, params, timeout=20):
+    # Wikimedia asks every program to say what it is and where it lives
+    req = urllib.request.Request(url + "?" + urllib.parse.urlencode(params), headers={
+        "User-Agent": "Tastebuds/%s (https://github.com/%s)" % (VERSION, REPO),
+        "Accept": "application/sparql-results+json, application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _wikidata_search(text, limit):
+    return _wikidata_get(WIKIDATA_API, {
+        "action": "wbsearchentities", "search": text, "language": "en", "uselang": "en",
+        "type": "item", "limit": limit, "format": "json"}).get("search") or []
+
+
+def search_festivals(q):
+    """Festivals and awards by name: [{id, name, about}]. Raises if Wikidata
+    can't be reached, so the panel can say so."""
+    q = (q or "").strip()
+    if not q:
+        return []
+    out, seen = [], set()
+    for text in (q, q + " film festival"):
+        for r in _wikidata_search(text, 20):
+            name, about = r.get("label") or "", r.get("description") or ""
+            if r.get("id") in seen or not re.search(
+                    r"festival|award|prize|berlinale|mostra", (name + " " + about).lower()):
+                continue
+            seen.add(r["id"])
+            out.append({"id": r["id"], "name": name, "about": about})
+        if out:
+            break
+    return out[:8]
+
+
+def _festival_award_ids(name):
+    """Prizes named after the festival ("Sundance Special Jury Prize", "Academy
+    Award for Best Picture"): not all of them are linked to it on Wikidata."""
+    stem = name[:-1] if name.lower().endswith("awards") else re.split(
+        r"\s+(?:international\s+)?film festival", re.sub(r"^\d{4}\s+", "", name), flags=re.I)[0]
+    if len(stem) < 4:
+        return []
+    return [r["id"] for r in _wikidata_search(stem, 50)
+            if re.search(r"award|prize", ((r.get("label") or "") + " " + (r.get("description") or "")).lower())
+            and re.match(r"Q\d+$", str(r.get("id")))]
+
+
+# How Wikidata says that a film was shown, nominated, or awarded. ?e is the
+# festival or something that belongs to it (an edition, a prize, its organizer).
+# Premieres are recorded as a publication date with the edition as its place, or
+# as an event; prizes carry "conferred by", a location, or their ceremony.
+_GIVEN = "pq:P1027|pq:P276|pq:P805"
+FESTIVAL_ROUTES = (
+    ("shown", "?film wdt:P5072 ?e ."),
+    ("shown", "?s pq:P291 ?e . ?film p:P577 ?s ."),
+    ("shown", "?film wdt:P793 ?e ."),
+    ("shown", "?s pq:P5072 ?e . ?film p:P793 ?s ."),
+    ("won", "?film wdt:P166 ?e ."),
+    ("won", "?s %s ?e . ?film p:P166 ?s ." % _GIVEN),
+    ("nominated", "?film wdt:P1411 ?e ."),
+    ("nominated", "?s %s ?e . ?film p:P1411 ?s ." % _GIVEN),
+)
+
+
+def festival_members_query(festival_id):
+    """Everything that belongs to a festival: editions, prizes, organizer."""
+    return """SELECT DISTINCT ?e WHERE {
+  { ?e wdt:P179 wd:%(f)s } UNION { ?e wdt:P31 wd:%(f)s } UNION { ?e wdt:P361 wd:%(f)s }
+  UNION { ?e wdt:P1027 wd:%(f)s } UNION { wd:%(f)s wdt:P664 ?e } }""" % {"f": festival_id}
+
+
+def festival_route_query(route, members):
+    """One way a film can belong to the festival, as one small question. The
+    inner SELECT finds the films first; only then are their TMDb ids looked up.
+    (All ways in one big question took Wikidata over a minute.)"""
+    return """SELECT DISTINCT ?tmdb WHERE {
+  { SELECT DISTINCT ?film WHERE { VALUES ?e { %s } %s } }
+  ?film wdt:P4947 ?tmdb . }""" % (" ".join("wd:" + m for m in members), route)
+
+
+def _wikidata_ask(query, var, timeout):
+    rows = _wikidata_get(WIKIDATA_QUERY, {"query": query, "format": "json"}, timeout=timeout)
+    return [r[var]["value"] for r in rows["results"]["bindings"] if var in r]
+
+
+def _look_up_festival(festival_id, name, found=lambda n: None):
+    """Ask Wikidata for a festival's films. Returns ({level: set of TMDb ids},
+    complete?). Raises if nothing could be learned."""
+    try:
+        members = _festival_award_ids(name)
+    except Exception:
+        members = []                              # a bonus; the rest works without it
+    try:
+        members += [u.rsplit("/", 1)[-1] for u in
+                    _wikidata_ask(festival_members_query(festival_id), "e", 45)]
+        complete = True
+    except Exception:
+        complete = False
+    members = [m for m in dict.fromkeys([festival_id] + members) if re.match(r"Q\d+$", m)]
+    by = {k: set() for k in FESTIVAL_LEVELS}
+    parts = [members[i:i + 80] for i in range(0, len(members), 80)]
+
+    def ask(job):
+        how, route, part = job
+        for attempt in range(2):
+            try:
+                return how, _wikidata_ask(festival_route_query(route, part), "tmdb", 45)
+            except Exception:
+                time.sleep(1.5)
+        return how, None
+    # three at a time: Wikidata asks programs not to send many at once
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        for how, ids in ex.map(ask, [(h, r, p) for h, r in FESTIVAL_ROUTES for p in parts]):
+            if ids is None:
+                complete = False
+                continue
+            by[how].update(int(t) for t in ids if t.isdigit())
+            found(len(set().union(*by.values())))
+    if not complete and not any(by.values()):
+        raise OSError("Wikidata didn't answer")
+    return by, complete
+
+
+def _festival_cache():
+    try:
+        with open(FESTIVAL_CACHE_PATH, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _cached_festival(festival_id):
+    """(films, still fresh?) from the cache, or (None, False)."""
+    ent = _festival_cache().get(festival_id)
+    if not (isinstance(ent, dict) and all(isinstance(ent.get(k), list) for k in FESTIVAL_LEVELS)):
+        return None, False
+    return ({k: ent[k] for k in FESTIVAL_LEVELS},
+            time.time() - ent.get("ts", 0) < ent.get("ttl", FESTIVAL_TTL))
+
+
+def _festival_job(festival_id, name):
+    """Start looking a festival up in the background (once), so that nothing has
+    to hold a connection open for it. Returns the running job."""
+    with _festival_lock:
+        job = _festival_jobs.get(festival_id)
+        if job:
+            return job
+        job = _festival_jobs[festival_id] = {"done": threading.Event(), "found": 0, "waited": False}
+
+    def work():
+        t0 = time.time()
+        try:
+            by, complete = _look_up_festival(festival_id, name, lambda n: job.update(found=n))
+            by["nominated"] |= by["won"]
+            by["shown"] |= by["nominated"]
+            ent = {k: sorted(by[k]) for k in FESTIVAL_LEVELS}
+            with _festival_lock:
+                cache = _festival_cache()
+                old = len((cache.get(festival_id) or {}).get("shown") or [])
+                # half an answer is worth keeping for a day, but never over a fuller one
+                if ent["shown"] and (complete or len(ent["shown"]) >= old):
+                    cache[festival_id] = dict(ent, ts=time.time(), name=name,
+                                              ttl=FESTIVAL_TTL if complete else 86400)
+                    _atomic_write(FESTIVAL_CACHE_PATH, json.dumps(cache))
+            if not ent["shown"]:
+                _festival_empty[festival_id] = time.time()
+            _festival_failed.pop(festival_id, None)
+            LOG("festival %s: %d shown, %d nominated, %d awarded%s (%.0f s)" % (
+                name or festival_id, len(ent["shown"]), len(ent["nominated"]), len(ent["won"]),
+                "" if complete else ", incomplete", time.time() - t0))
+        except Exception as e:
+            _festival_failed[festival_id] = time.time()
+            LOG("festival %s: no answer from Wikidata after %.0f s (%s)" % (
+                name or festival_id, time.time() - t0, str(e)[:120]))
+        finally:
+            with _festival_lock:
+                _festival_jobs.pop(festival_id, None)
+            job["done"].set()
+
+    threading.Thread(target=work, daemon=True).start()
+    return job
+
+
+def festival_status(festival_id, name="", retry=False):
+    """For the Channels panel, answered at once: {"state": "ready", "counts"} |
+    {"state": "looking", "found": so far} | {"state": "error"}."""
+    if not re.match(r"Q\d+$", str(festival_id or "")):
+        return {"state": "ready", "counts": {k: 0 for k in FESTIVAL_LEVELS}}
+    films, fresh = _cached_festival(festival_id)
+    if films:
+        if not fresh:
+            _festival_job(festival_id, name)      # refresh quietly; the old list does for now
+        return {"state": "ready", "counts": {k: len(v) for k, v in films.items()}}
+    if retry:
+        _festival_failed.pop(festival_id, None)
+        _festival_empty.pop(festival_id, None)
+    if time.time() - _festival_empty.get(festival_id, 0) < FESTIVAL_RETRY:
+        return {"state": "ready", "counts": {k: 0 for k in FESTIVAL_LEVELS}}
+    job = _festival_jobs.get(festival_id)
+    if not job and time.time() - _festival_failed.get(festival_id, 0) < FESTIVAL_RETRY:
+        return {"state": "error"}
+    if not job:
+        job = _festival_job(festival_id, name)
+    return {"state": "looking", "found": job["found"]}
+
+
+def festival_films(festival_id, name="", patience=None):
+    """{"shown": [ids], "nominated": [ids], "won": [ids]}: TMDb ids, where a
+    winner also counts as nominated and shown. An old list is used while a new
+    one is looked up. Without any list yet: waits a little, then raises
+    FestivalPending (the lookup goes on), or OSError if Wikidata doesn't answer."""
+    if not re.match(r"Q\d+$", str(festival_id or "")):
+        return {k: [] for k in FESTIVAL_LEVELS}
+    films, fresh = _cached_festival(festival_id)
+    recently_failed = time.time() - _festival_failed.get(festival_id, 0) < FESTIVAL_RETRY
+    if films:
+        if not fresh and not recently_failed:
+            _festival_job(festival_id, name)
+        return films
+    if recently_failed:
+        raise OSError("Wikidata didn't answer a moment ago")
+    if time.time() - _festival_empty.get(festival_id, 0) < FESTIVAL_RETRY:
+        return {k: [] for k in FESTIVAL_LEVELS}
+    job = _festival_job(festival_id, name)
+    if job["waited"] or not job["done"].wait(FESTIVAL_PATIENCE if patience is None else patience):
+        job["waited"] = True                      # one long wait per lookup is enough
+        raise FestivalPending(name)
+    films, _ = _cached_festival(festival_id)
+    if films:
+        return films
+    if festival_id in _festival_failed:
+        raise OSError("Wikidata didn't answer")
+    return {k: [] for k in FESTIVAL_LEVELS}
+
+
+def _fetch_festival(channel):
+    """Candidates = a random handful of the festival's films you haven't logged."""
+    films = festival_films(channel.get("festival_id"), channel.get("festival_name", ""))
+    pool = films[channel.get("level", "shown")]
+    with _io_lock:
+        logged = rated_ids() | watchlist_ids() | not_interested_ids()
+        seen = seen_rated_ids() | watchlist_ids() | not_interested_ids()
+    fresh = [i for i in pool if i not in logged] or [i for i in pool if i not in seen]
+    prefs = load_providers()
+    filtered = bool(prefs["region"] and prefs["providers"])
+    ids = random.sample(fresh, min(len(fresh), 80 if filtered else 20))
+    keep = available_ids(ids)
+    ids = [i for i in ids if i in keep][:20]
+
+    def look_up(i):
+        try:
+            return _movie_from_tmdb(tmdb_get("movie/%d" % i, {"language": LANGUAGE}))
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403):
+                raise
+            return None                           # e.g. removed from TMDb
+        except Exception:
+            return None
+    genre_map()                                   # once, before the parallel lookups need it
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        out = [m for m in ex.map(look_up, ids) if m]
+    for m in out:
+        m["channel"] = channel["name"]
     return out
 
 
@@ -548,12 +868,15 @@ def not_interested_ids():
 
 def stats():
     counts = {"3": 0, "2": 0, "1": 0, "0": 0}
+    watch, notint = watchlist_ids(), not_interested_ids()
     for line in _table_lines(MD_PATH):
         cells = [c.strip() for c in line.strip().strip("|").split("|")]
         if len(cells) > MD_ID_COL and cells[MD_ID_COL].isdigit() and cells[0] in counts:
+            if cells[0] == "0" and int(cells[MD_ID_COL]) in (watch | notint):
+                continue          # moved on to the watchlist / not-interested list
             counts[cells[0]] += 1
-    counts["watch"] = len(watchlist_ids())
-    counts["notint"] = len(not_interested_ids())
+    counts["watch"] = len(watch)
+    counts["notint"] = len(notint)
     return counts
 
 
@@ -601,17 +924,117 @@ def remove_row_by_id(path, id_col, movie_id):
     if not os.path.exists(path):
         return
     lines = _read_lines(path)
-    target = None
-    for i, line in enumerate(lines):
-        s = line.strip()
-        if not s.startswith("|"):
+    kept = [line for line in lines if _row_id(line, id_col) != movie_id]
+    if len(kept) != len(lines):
+        _atomic_write(path, "".join(kept))
+
+
+def _row_id(line, id_col):
+    """The TMDb id in one table row, or None if the line isn't a film."""
+    s = line.strip()
+    if not s.startswith("|"):
+        return None
+    cells = [c.strip() for c in s.strip("|").split("|")]
+    return int(cells[id_col]) if len(cells) > id_col and cells[id_col].isdigit() else None
+
+
+# --------------------------------------------------------------------------
+# Exact undo: remember a film's row(s) before a change, put them back after.
+# The original line returns word for word (its date included) to its original
+# place in the file, so undoing leaves the file exactly as it was.
+# --------------------------------------------------------------------------
+def _film_files():
+    return ((MD_PATH, MD_ID_COL), (WATCHLIST_PATH, WATCH_ID_COL),
+            (NOT_INTERESTED_PATH, NOT_INTERESTED_ID_COL))
+
+
+def _table_end(lines):
+    """Index of the TABLE-END marker (or the end of the file without one)."""
+    return next((i for i, line in enumerate(lines) if TABLE_END_MARKER in line), len(lines))
+
+
+_row_order = {}     # path -> every film row seen this session, in file order
+
+
+def _known_order(path, rows):
+    """File order including rows that have moved away since: two neighbours can
+    leave and return in any order and still end up side by side as before."""
+    order = _row_order.setdefault(path, [])
+    known = set(order)
+    if all(r in known for r in rows):
+        return order
+    added, prev = {}, None                  # previous known row -> the new rows after it
+    for r in rows:
+        if r in known:
+            prev = r
+        else:
+            added.setdefault(prev, []).append(r)
+    newest = added.pop(prev, [])            # the app only ever adds at the end
+    order[:] = added.pop(None, []) + [x for o in order for x in (o, *added.get(o, ()))] + newest
+    return order
+
+
+def film_snapshot(movie_id):
+    """Every row this film has right now: [{path, line, after, gap}]. `after`
+    holds the rows that belong below it, which is how its place is found again
+    even if others came or went in the meantime; `gap` counts the blank lines
+    between it and the end of the table. Call with _io_lock held."""
+    snap = []
+    for path, col in _film_files():
+        lines = _read_lines(path) if os.path.exists(path) else []
+        lines = lines[:_table_end(lines)]
+        ids = [_row_id(line, col) for line in lines]
+        if movie_id not in ids:
             continue
-        cells = [c.strip() for c in s.strip("|").split("|")]
-        if len(cells) > id_col and cells[id_col].isdigit() and int(cells[id_col]) == movie_id:
-            target = i
-    if target is not None:
-        del lines[target]
-        _atomic_write(path, "".join(lines))
+        order = _known_order(path, [ln for ln, rid in zip(lines, ids) if rid is not None])
+        for i, rid in enumerate(ids):
+            if rid == movie_id:
+                snap.append({"path": path, "col": col, "line": lines[i],
+                             "after": order[order.index(lines[i]) + 1:],
+                             "gap": sum(1 for r in ids[i + 1:] if r is None)})
+    return snap
+
+
+def restore_film(movie_id, snap):
+    """Undo: take the film out of every list, then put its old rows back.
+    An empty snapshot means it wasn't logged before. Call with _io_lock held."""
+    for path, col in _film_files():
+        remove_row_by_id(path, col, movie_id)
+    for s in snap:
+        lines = _read_lines(s["path"])
+        end, after = _table_end(lines), set(s["after"])
+        pos = next((i for i, line in enumerate(lines[:end]) if line in after), None)
+        if pos is None:                               # it was the last film: count from the end
+            pos, gap = end, s["gap"]
+            while gap > 0 and pos > 0:
+                pos -= 1
+                gap -= _row_id(lines[pos], s["col"]) is None
+        lines.insert(pos, s["line"])
+        _atomic_write(s["path"], "".join(lines))
+
+
+_undo_tickets = {}      # ticket -> (movie id, snapshot), for the lists and the recommender
+UNDO_TICKETS_MAX = 500
+
+
+def undo_ticket(movie_id, snap):
+    ticket = secrets.token_hex(8)
+    _undo_tickets[ticket] = (movie_id, snap)
+    while len(_undo_tickets) > UNDO_TICKETS_MAX:
+        _undo_tickets.pop(next(iter(_undo_tickets)))
+    return ticket
+
+
+def redeem_undo(ticket):
+    """Reverse the change this ticket was handed out for. Returns the film's id,
+    or None if the ticket is unknown (already used, or the app restarted).
+    Call with _io_lock held."""
+    entry = _undo_tickets.get(str(ticket or ""))
+    if entry is None:
+        return None
+    restore_film(*entry)
+    _undo_tickets.pop(str(ticket), None)     # only once it's safely back on disk
+    return entry[0]
 
 
 # --------------------------------------------------------------------------
@@ -671,9 +1094,13 @@ def find_movies(q):
 
 
 def set_status(movie, status):
-    """Move a film to a new status: remove it from every file, then add to the target."""
+    """Move a film to a new status: remove it from every file, then add to the
+    target. Returns an undo ticket."""
     mid = int(movie["id"])
+    if status not in ("0", "1", "2", "3", "watchlist", "not-interested"):
+        raise ValueError("unknown status")       # never delete without a destination
     with _io_lock:
+        snap = film_snapshot(mid)
         remove_row_by_id(MD_PATH, MD_ID_COL, mid)
         remove_row_by_id(WATCHLIST_PATH, WATCH_ID_COL, mid)
         remove_row_by_id(NOT_INTERESTED_PATH, NOT_INTERESTED_ID_COL, mid)
@@ -683,6 +1110,18 @@ def set_status(movie, status):
             append_watchlist(movie)
         elif status == "not-interested":
             append_not_interested(movie)
+        return undo_ticket(mid, snap)
+
+
+def remove_from_list(movie_id, name="watchlist"):
+    """Take a film off the watchlist, or off the not-interested list (it may
+    then be suggested again). Returns an undo ticket."""
+    path, col = {"watchlist": (WATCHLIST_PATH, WATCH_ID_COL),
+                 "not-interested": (NOT_INTERESTED_PATH, NOT_INTERESTED_ID_COL)}[name]
+    with _io_lock:
+        snap = film_snapshot(movie_id)
+        remove_row_by_id(path, col, movie_id)
+        return undo_ticket(movie_id, snap)
 
 
 # --------------------------------------------------------------------------
@@ -805,6 +1244,34 @@ def share_export():
     return out
 
 
+def save_share_file(name=""):
+    """Write your taste file into the data folder and show it in Finder or
+    Explorer. (The app's window can't download files the way a browser does.)
+    Returns the file name."""
+    name = str(name or "").strip()[:60]
+    payload = dict(share_export(), name=name, exported=date.today().isoformat())
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    fname = (slug + "-" if slug else "") + "tastebuds.json"
+    path = os.path.join(DATA_DIR, fname)
+    _atomic_write(path, json.dumps(payload, ensure_ascii=False))
+    try:
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", "-R", path])
+        elif os.name == "nt":
+            subprocess.Popen('explorer /select,"%s"' % path)
+        else:
+            subprocess.Popen(["xdg-open", DATA_DIR])
+    except Exception:
+        pass
+    return fname
+
+
+def _web_link(url):
+    """A friend's file is someone else's data: keep http(s) links, drop the rest."""
+    url = str(url or "")
+    return url if url.startswith(("https://", "http://")) else ""
+
+
 def _clean_friend(data):
     """Sanitize one imported friend record: name, capped film lists, seen ids,
     and (when present and well-formed) their portable taste model. Old likes-only
@@ -816,7 +1283,7 @@ def _clean_friend(data):
         for m in (data.get(key) or [])[:cap]:   # cap an imported file to a sane size
             if isinstance(m, dict) and str(m.get("id", "")).isdigit():
                 out.append({"id": int(m["id"]), "title": str(m.get("title", "")), "year": str(m.get("year", "")),
-                            "genres": m.get("genres", ""), "link": str(m.get("link", ""))})
+                            "genres": m.get("genres", ""), "link": _web_link(m.get("link"))})
         return out
 
     fr = {"name": name, "likes": films("likes", 5000), "dislikes": films("dislikes", 5000),
@@ -869,6 +1336,8 @@ def friends_info():
 
 def save_friend(data):
     """Add or replace one friend (keyed by name) in friends.json."""
+    if not (isinstance(data, dict) and isinstance(data.get("likes"), list)):
+        raise ValueError("not a taste file")
     fr = _clean_friend(data)
     friends = [d for d in load_friends() if (d.get("name") or "a friend") != fr["name"]]
     friends.append(fr)
@@ -911,6 +1380,66 @@ def save_providers(region, providers):
     ids = ids[:40]
     _atomic_write(PROVIDERS_PATH, json.dumps({"region": region, "providers": ids}, ensure_ascii=False))
     return {"region": region, "providers": ids}
+
+
+PROVIDERS_TTL = 7 * 86400   # availability moves slowly; re-check weekly
+_providers_cache_lock = threading.Lock()
+
+
+def available_ids(ids, prefs=None):
+    """"Where you watch" for films that didn't come from TMDb discover (which
+    filters by itself): the ones you can stream on your services. All of them
+    if the filter is off. A film whose lookup fails stays in: better a maybe
+    than a film wrongly dropped."""
+    ids = list(ids)
+    prefs = prefs or load_providers()
+    region, mine = prefs.get("region"), {int(x) for x in prefs.get("providers") or []}
+    if not (region and mine and ids):
+        return set(ids)
+    with _providers_cache_lock:
+        try:
+            with open(PROVIDERS_CACHE_PATH, "r", encoding="utf-8") as f:
+                cache = json.load(f)
+        except Exception:
+            cache = {}
+    now = time.time()
+
+    def known(i):
+        e = cache.get("%d:%s" % (i, region))
+        return e if isinstance(e, dict) and now - e.get("ts", 0) <= PROVIDERS_TTL else None
+
+    def look_up(i):
+        try:
+            d = tmdb_get("movie/%d/watch/providers" % i, {}) or {}
+            flat = ((d.get("results") or {}).get(region) or {}).get("flatrate") or []
+            return {"ts": now, "flatrate": [int(p["provider_id"]) for p in flat if p.get("provider_id") is not None]}
+        except Exception:
+            return None
+
+    todo = [i for i in dict.fromkeys(ids) if known(i) is None]
+    fresh = {}
+    if todo:
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            fresh = {i: e for i, e in zip(todo, ex.map(look_up, todo)) if e}
+    if fresh:
+        with _providers_cache_lock:
+            try:                                  # merge: another lookup may have saved meanwhile
+                with open(PROVIDERS_CACHE_PATH, "r", encoding="utf-8") as f:
+                    cache = json.load(f)
+            except Exception:
+                pass
+            cache.update({"%d:%s" % (i, region): e for i, e in fresh.items()})
+            try:
+                os.makedirs(os.path.dirname(PROVIDERS_CACHE_PATH), exist_ok=True)
+                _atomic_write(PROVIDERS_CACHE_PATH, json.dumps(cache))
+            except Exception:
+                pass
+    out = set()
+    for i in ids:
+        e = fresh.get(i) or known(i)
+        if e is None or set(e.get("flatrate") or []) & mine:
+            out.add(i)
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -1001,8 +1530,8 @@ def next_candidate(include_shortlist=False):
         with _io_lock:
             already = ((seen_rated_ids() if include_shortlist else rated_ids())
                        | watchlist_ids() | not_interested_ids() | _shown_session)
-        attempts, fetched, last_err = 0, False, None
-        while not _buffer and attempts < 14:
+        attempts, fetched, last_err, pending = 0, False, None, None
+        while not _buffer and chans and attempts < 14:
             attempts += 1
             channel = random.choice(chans)
             try:
@@ -1013,6 +1542,10 @@ def next_candidate(include_shortlist=False):
                     return {"error": "auth"}
                 fetched = True          # TMDb answered; just not with films
                 continue
+            except FestivalPending as e:
+                pending = str(e)
+                chans = [c for c in chans if c is not channel]     # the others needn't wait for it
+                continue
             except Exception as e:
                 last_err = e
                 continue
@@ -1020,6 +1553,8 @@ def next_candidate(include_shortlist=False):
                 if c["id"] not in already:
                     _buffer.append(c)
         if not _buffer:
+            if pending is not None and not fetched:
+                return {"error": "festival", "detail": pending}
             if not fetched and last_err is not None:   # never reached TMDb at all
                 return {"error": "network", "detail": str(last_err)[:200]}
             return None
@@ -1050,13 +1585,13 @@ def fetch_director(movie_id):
     cache = _directors(); key = str(movie_id)
     if key in cache:
         return cache[key]
-    director = None
-    if API_KEY:
-        try:
-            data = tmdb_get(f"movie/{movie_id}/credits", {})
-            director = next((c["name"] for c in data.get("crew", []) if c.get("job") == "Director"), None)
-        except Exception:
-            director = None
+    if not API_KEY:
+        return None
+    try:
+        data = tmdb_get(f"movie/{movie_id}/credits", {})
+    except Exception:
+        return None          # couldn't ask (offline, busy): don't remember that as "none"
+    director = next((c["name"] for c in data.get("crew", []) if c.get("job") == "Director"), None)
     cache[key] = director
     try:
         _atomic_write(DIRECTOR_CACHE_PATH, json.dumps(cache))
@@ -1109,7 +1644,7 @@ def fetch_details(movie_id):
                 out["poster"] = IMG_BASE + p
             out["overview"] = d.get("overview") or ""
         except Exception:
-            pass
+            return out       # couldn't ask: show what we have, try again next time
     _details_cache[movie_id] = out
     return out
 
@@ -1119,13 +1654,12 @@ def fetch_poster(movie_id):
     cache = _posters(); key = str(movie_id)
     if key in cache:
         return (IMG_BASE + cache[key]) if cache[key] else None
-    path = None
-    if API_KEY:
-        try:
-            data = tmdb_get(f"movie/{movie_id}", {})
-            path = data.get("poster_path")
-        except Exception:
-            path = None
+    if not API_KEY:
+        return None
+    try:
+        path = tmdb_get(f"movie/{movie_id}", {}).get("poster_path")
+    except Exception:
+        return None          # couldn't ask (offline, busy): try again next time
     cache[key] = path
     try:
         _atomic_write(POSTER_CACHE_PATH, json.dumps(cache))
@@ -1149,14 +1683,31 @@ def get_watchlist():
     return items
 
 
+def get_not_interested():
+    """Films you dismissed, newest first, in the same shape as the other lists."""
+    items = []
+    for line in _table_lines(NOT_INTERESTED_PATH):   # | Title | Year | Genres | TMDb ID | Link | Marked on |
+        c = [x.strip() for x in line.strip().strip("|").split("|")]
+        if len(c) > NOT_INTERESTED_ID_COL and c[NOT_INTERESTED_ID_COL].isdigit():
+            mid = int(c[NOT_INTERESTED_ID_COL])
+            items.append({"id": mid, "title": c[0], "year": c[1], "genres": c[2],
+                          "link": c[4] if len(c) > 4 else f"https://www.themoviedb.org/movie/{mid}",
+                          "poster": _poster_cached(mid), "director": _director_cached(mid)})
+    items.reverse()
+    return items
+
+
 def get_rated(status):
     """Films you rated with a given status ('3' liked … '0' not seen), newest
     first, enriched from caches only (posters fill in lazily via /api/poster)."""
     items = []
+    moved_on = (watchlist_ids() | not_interested_ids()) if status == "0" else set()   # as in stats()
     for line in _table_lines(MD_PATH):   # | Rating | Status | Title | Year | Genres | TMDb ID | Link | ... |
         c = [x.strip() for x in line.strip().strip("|").split("|")]
         if len(c) > MD_ID_COL and c[MD_ID_COL].isdigit() and c[0] == status:
             mid = int(c[MD_ID_COL])
+            if mid in moved_on:
+                continue
             items.append({"id": mid, "title": c[2], "year": c[3], "genres": c[4],
                           "link": c[6] if len(c) > 6 else f"https://www.themoviedb.org/movie/{mid}",
                           "poster": _poster_cached(mid), "director": _director_cached(mid)})
@@ -1191,7 +1742,7 @@ def _run_recommender_inproc(extra_args):
             recommend.main()
     except SystemExit as e:
         if e.code not in (0, None):
-            return False, "The recommender failed (exit %s)." % e.code
+            return False, "Something went wrong while working out recommendations (code %s)." % e.code
     except Exception as e:
         return False, str(e)
     finally:
@@ -1202,7 +1753,18 @@ def _run_recommender_inproc(extra_args):
         return False, "Couldn't parse the recommender's output."
 
 
+_recommender_lock = threading.Lock()
+
+
 def run_recommender(extra_args, timeout=600):
+    """One run at a time. In the packaged app a run borrows this process's argv
+    and stdout, so two at once would read each other's answers; and a second
+    run that waits finds the freshly trained model instead of training its own."""
+    with _recommender_lock:
+        return _run_recommender(extra_args, timeout)
+
+
+def _run_recommender(extra_args, timeout):
     if getattr(sys, "frozen", False) or os.environ.get("TASTEBUDS_INPROC") == "1":
         return _run_recommender_inproc(extra_args)
     if not os.path.exists(RECOMMEND_PY):
@@ -1211,7 +1773,7 @@ def run_recommender(extra_args, timeout=600):
         proc = subprocess.run([sys.executable, RECOMMEND_PY, "--json"] + extra_args,
                               cwd=ML_DIR, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
-        return False, "The recommender took too long and was stopped."
+        return False, "This took too long, so Tastebuds stopped it. Please try again."
     except Exception as e:
         return False, str(e)
     if proc.returncode != 0:
@@ -1462,6 +2024,155 @@ def open_data_folder():
         return False
 
 
+# --------------------------------------------------------------------------
+# Updates (About > Check for updates)
+#
+# Nothing is contacted until the user presses the button. Then: ask GitHub for
+# the newest published release; if it is newer and this is a downloaded app,
+# fetch the installer for this computer, check it against the SHA-256 checksum
+# GitHub publishes for it, hand it to the system, and quit so the installer can
+# replace the app. A copy that runs from the code folder is only told about the
+# new version (it updates with git). Your data folder is never touched.
+#
+# The two file names below are the ones .github/workflows/release.yml uploads.
+# --------------------------------------------------------------------------
+REPO = "VladGiurgiu0/movies"
+RELEASE_API = "https://api.github.com/repos/%s/releases/latest" % REPO
+RELEASE_PAGE = "https://github.com/%s/releases/latest" % REPO
+RELEASE_FILES = "https://github.com/%s/releases/download/" % REPO
+UPDATE_FILES = {"darwin": "Tastebuds-Mac.dmg", "win32": "Tastebuds-Windows-Setup.exe"}
+QUIT_APP = None        # set by app/launch.py: closes the app window and quits
+_update_lock = threading.Lock()
+_update = {"state": "idle"}   # idle | downloading | ready | installing | error
+
+
+def _version_tuple(v):
+    m = re.match(r"v?(\d+)\.(\d+)\.(\d+)$", str(v or "").strip())
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def can_install_updates():
+    """Only a downloaded app can swap itself for a newer download."""
+    return bool(getattr(sys, "frozen", False)) and sys.platform in UPDATE_FILES
+
+
+def check_for_update():
+    """Ask GitHub for the newest release. Returns a dict for the About panel."""
+    req = urllib.request.Request(RELEASE_API, headers={
+        "User-Agent": "tastebuds/" + VERSION, "Accept": "application/vnd.github+json"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            rel = json.loads(resp.read().decode("utf-8"))
+        latest = _version_tuple(rel.get("tag_name"))
+        if latest is None:
+            raise ValueError("unexpected answer")
+    except urllib.error.HTTPError as e:
+        busy = e.code in (403, 429)
+        return {"ok": False, "page": RELEASE_PAGE, "error":
+                "GitHub is busy right now. Please try again in an hour." if busy
+                else "Couldn't check for updates. Please try again later."}
+    except Exception:
+        return {"ok": False, "page": RELEASE_PAGE, "error":
+                "Couldn't check for updates. Check your internet connection and try again."}
+    page = str(rel.get("html_url") or "")
+    out = {"ok": True, "current": VERSION, "latest": ".".join(map(str, latest)),
+           "newer": latest > _version_tuple(VERSION),
+           "page": page if page.startswith("https://github.com/") else RELEASE_PAGE,
+           "can_install": False, "size": 0}
+    if out["newer"] and can_install_updates():
+        for a in rel.get("assets") or []:
+            if (a.get("name") == UPDATE_FILES[sys.platform]
+                    and str(a.get("browser_download_url") or "").startswith(RELEASE_FILES)
+                    and re.match(r"sha256:[0-9a-f]{64}$", str(a.get("digest") or ""))):
+                out["can_install"], out["size"] = True, int(a.get("size") or 0)
+                with _update_lock:
+                    same = _update["state"] == "ready" and _update.get("version") == out["latest"]
+                    if _update["state"] not in ("downloading", "installing") and not same:
+                        _update.clear()
+                        _update.update(state="idle", version=out["latest"], name=a["name"],
+                                       url=a["browser_download_url"], total=out["size"],
+                                       sha256=a["digest"].split(":", 1)[1], done=0)
+                break
+    return out
+
+
+def update_status():
+    with _update_lock:
+        return {k: _update.get(k) for k in ("state", "version", "done", "total", "error")}
+
+
+def _sha256_of(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def start_update_download():
+    """Fetch the installer found by check_for_update(), in the background."""
+    with _update_lock:
+        if _update["state"] in ("downloading", "ready"):
+            return True, ""
+        if not _update.get("url"):
+            return False, "Check for updates first."
+        _update.update(state="downloading", done=0, error="")
+        job = dict(_update)
+    threading.Thread(target=_download_update, args=(job,), daemon=True).start()
+    return True, ""
+
+
+def _download_update(job):
+    def finish(**kw):
+        with _update_lock:
+            _update.update(kw)
+    folder = os.path.join(tempfile.gettempdir(), "tastebuds-update")
+    path = os.path.join(folder, job["name"])
+    try:
+        os.makedirs(folder, exist_ok=True)
+        req = urllib.request.Request(job["url"], headers={"User-Agent": "tastebuds/" + VERSION})
+        done = 0
+        with urllib.request.urlopen(req, timeout=30) as resp, open(path, "wb") as f:
+            for block in iter(lambda: resp.read(1 << 18), b""):
+                f.write(block)
+                done += len(block)
+                finish(done=done)
+        if _sha256_of(path) != job["sha256"]:
+            os.remove(path)
+            finish(state="error", error="The download was damaged, so Tastebuds deleted it. Please try again.")
+            return
+        finish(state="ready", path=path)
+    except Exception:
+        finish(state="error", error="The download stopped. Check your internet connection and try again.")
+
+
+def install_update():
+    """Open the checked installer, then quit so it can replace the app.
+    Returns (ok, message)."""
+    with _update_lock:
+        if _update["state"] != "ready":
+            return False, "Download the update first."
+        path, sha = _update["path"], _update["sha256"]
+    try:
+        if _sha256_of(path) != sha:          # still the file we checked?
+            raise ValueError("changed")
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", path])
+        else:
+            os.startfile(path)               # noqa: only exists on Windows
+    except Exception:
+        with _update_lock:
+            _update.update(state="idle", done=0)
+        return False, "Couldn't open the installer. Please download the update again."
+    with _update_lock:
+        _update["state"] = "installing"
+    if QUIT_APP is not None:                 # leave time for the page to say goodbye
+        t = threading.Timer(2.0, QUIT_APP)
+        t.daemon = True
+        t.start()
+    return True, ""
+
+
 # ---- QR encoder (byte mode, ECC level M, versions 1-10) --------------------
 _QR_DATA_CW = {1: 16, 2: 28, 3: 44, 4: 64, 5: 86, 6: 108, 7: 124, 8: 154, 9: 182, 10: 216}
 _QR_BLOCKS = {1: [(1, 16, 10)], 2: [(1, 28, 16)], 3: [(1, 44, 26)], 4: [(2, 32, 18)],
@@ -1700,6 +2411,12 @@ PAGE = r"""<!DOCTYPE html>
   }
   *{box-sizing:border-box}
   html,body{height:100%}
+  /* Keyboard focus: a ring drawn as a shadow, because shadows follow each
+     button's own rounded corners in every engine (older WebKit draws outlines
+     as plain rectangles). The transparent outline shows in high-contrast mode. */
+  :where(a,button){border-radius:6px}
+  :is(a,button,select,input:not([type=checkbox]):not([type=range]):not([type=file])):focus-visible{
+    outline:2px solid transparent;box-shadow:0 0 0 2px var(--card),0 0 0 4px var(--blue)}
   body{
     margin:0;background:var(--bg);color:var(--txt);
     font-family:system-ui,"Helvetica Neue",Arial,sans-serif;
@@ -1724,7 +2441,7 @@ PAGE = r"""<!DOCTYPE html>
   .wnum{display:inline-flex;width:26px;height:26px;border-radius:50%;background:var(--gray-tint);color:var(--txt);
         font-weight:700;font-size:13px;align-items:center;justify-content:center;flex:0 0 auto}
   .win-sub{font-size:12px;color:var(--muted);letter-spacing:-.01em}
-  .srcchip{display:inline-block;background:rgba(18,143,134,.12);color:var(--teal);font-size:11.5px;font-weight:600;
+  .srcchip{display:inline-block;align-self:flex-start;background:rgba(18,143,134,.12);color:var(--teal);font-size:11.5px;font-weight:600;
            padding:3px 10px;border-radius:980px;margin-bottom:10px;letter-spacing:-.01em}
   .cardfoot{display:flex;justify-content:space-between;align-items:center;margin-top:12px}
   #rec-body{min-height:542px}
@@ -1761,8 +2478,6 @@ PAGE = r"""<!DOCTYPE html>
          font:inherit;font-size:12.5px;font-weight:560;padding:6px 12px;border-radius:980px;
          cursor:pointer;letter-spacing:-.01em}
   .ghost:hover{filter:brightness(1.05)}
-  .tally{font-size:12.5px;color:var(--muted);letter-spacing:-.01em;text-align:right}
-  .tally b{color:var(--txt);font-weight:600}
   .card{width:100%;max-width:860px;background:var(--card);border:1px solid var(--line);
         border-radius:26px;padding:30px;margin:0;box-shadow:var(--shadow)}
   .row{display:flex;gap:30px;height:390px}
@@ -1798,14 +2513,28 @@ PAGE = r"""<!DOCTYPE html>
   .undo{background:none;border:none;color:var(--muted);font:inherit;font-size:13px;
         cursor:pointer;padding:6px 0;letter-spacing:-.01em}
   .undo:hover{color:var(--txt)}
+  .foot-msg{font-size:12.5px;color:var(--muted);letter-spacing:-.01em;text-align:center}
   .msg{padding:48px 14px;text-align:center;color:var(--muted);line-height:1.6;font-size:15px}
   .msg code{background:var(--gray-tint);padding:2px 7px;border-radius:6px;color:var(--txt);font-size:13px}
 
   /* Channels overlay */
-  .overlay{position:fixed;inset:0;background:rgba(0,0,0,.32);display:none;
+  /* Panels and lists fade in and out. The blurred background is an element of
+     its own (#dim) that only changes opacity, so it eases in instead of snapping
+     on. Keep it OUTSIDE the overlays: inside a scrolling one, WebKit (the Mac
+     app, Safari) paints it over the panel once the panel stops moving. */
+  #dim{position:fixed;inset:0;z-index:9;pointer-events:none;background:rgba(0,0,0,.32);opacity:0;visibility:hidden;
+       -webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px);transition:opacity .4s ease,visibility 0s linear .4s}
+  #dim.on{opacity:1;visibility:visible;transition-delay:0s}
+  .overlay{position:fixed;inset:0;display:flex;visibility:hidden;pointer-events:none;
            align-items:flex-start;justify-content:center;padding:40px 16px;z-index:10;
-           overflow:auto;-webkit-backdrop-filter:blur(3px);backdrop-filter:blur(3px)}
-  .overlay.open{display:flex}
+           overflow:auto;transition:visibility 0s linear .4s}
+  .overlay.open{visibility:visible;pointer-events:auto;transition-delay:0s}
+  .overlay>.panel{opacity:0;transform:translateY(10px) scale(.985);
+           transition:opacity .22s ease,transform .4s cubic-bezier(.32,.72,0,1)}
+  .overlay.open>.panel{opacity:1;transform:none}
+  @media (prefers-reduced-motion:reduce){
+    #dim,.overlay,.overlay>.panel,.wl-sheet{transition-duration:.01s!important;transition-delay:0s!important}
+  }
   .panel{width:100%;max-width:560px;background:var(--card);border:1px solid var(--line);
          border-radius:20px;box-shadow:var(--shadow);padding:22px}
   .panel h2{font-size:19px;font-weight:600;letter-spacing:-.02em;margin:0}
@@ -1831,9 +2560,9 @@ PAGE = r"""<!DOCTYPE html>
   .gchip{font-size:12px;padding:5px 11px;border-radius:980px;border:1px solid var(--line);
          color:var(--muted);background:var(--card);cursor:pointer;letter-spacing:-.01em;user-select:none}
   .gchip.on{background:var(--blue);border-color:var(--blue);color:#fff}
-  .seg{display:inline-flex;background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden}
-  .seg button{appearance:none;background:none;border:none;font:inherit;font-size:12.5px;
-              padding:7px 12px;color:var(--txt);cursor:pointer}
+  .seg{display:inline-flex;gap:2px;padding:2px;background:var(--card);border:1px solid var(--line);border-radius:10px}
+  .seg button{appearance:none;background:none;border:none;font:inherit;font-size:12.5px;border-radius:7px;
+              padding:5px 11px;color:var(--txt);cursor:pointer}
   .seg button.on{background:var(--blue);color:#fff}
   .prow{display:flex;gap:10px;justify-content:flex-end;margin-top:18px}
   .pbtn{appearance:none;border:none;border-radius:11px;padding:11px 18px;font:inherit;
@@ -1848,8 +2577,6 @@ PAGE = r"""<!DOCTYPE html>
   .er .es{font-size:11.5px;color:var(--muted);font-weight:500}
   .er .estat{font-size:11.5px;color:var(--muted);letter-spacing:-.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .er select{font:inherit;font-size:12.5px;padding:6px 8px;border-radius:9px;border:1px solid var(--line);background:var(--card);color:var(--txt);flex:0 0 auto}
-  .er .er-link{font-size:12px;color:var(--blue);text-decoration:none;flex:0 0 auto;white-space:nowrap}
-  .er .er-link:hover{text-decoration:underline}
 
   /* Channels: kind-aware list + collapsible add cards */
   .chlist-empty{font-size:12.5px;color:var(--muted);padding:6px 0;letter-spacing:-.01em}
@@ -1890,7 +2617,7 @@ PAGE = r"""<!DOCTYPE html>
   .stat b{font-weight:600}
   .drv{display:flex;align-items:center;gap:9px;margin:5px 0;font-size:12px}
   .drv .nm{flex:0 0 160px;color:var(--txt);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .drv .bar{height:9px;border-radius:6px;background:var(--teal);min-width:2px}
+  .drv .bar{padding:0;height:9px;border-radius:6px;background:var(--teal);min-width:2px}
   .drv .bar.neg{background:var(--coral)}
   .rec{display:flex;gap:13px;padding:13px 0;border-bottom:1px solid var(--line);align-items:flex-start}
   .rec img,.rec .ph{width:56px;height:84px;flex:0 0 56px;border-radius:9px;object-fit:cover;background:var(--gray-tint)}
@@ -1920,6 +2647,7 @@ PAGE = r"""<!DOCTYPE html>
   .tip:hover::after,.tip.show::after{opacity:1}
   .tip::after{white-space:pre-line}
   .tip.edge::after{left:0;transform:none;width:300px}
+  .tip.below::after{bottom:auto;top:150%}
 
   /* Flip card: rater on the front, recommender on the back */
   .flip-wrap{position:relative;perspective:2200px;min-height:560px;transition:height .45s cubic-bezier(.4,0,.2,1)}
@@ -1950,6 +2678,10 @@ PAGE = r"""<!DOCTYPE html>
   .friend-row{display:flex;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid var(--line)}
   .friend-row .fn{flex:1;min-width:0;font-size:14px;font-weight:600;letter-spacing:-.01em;
         white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .share-sec{border-top:1px solid var(--line);margin-top:18px;padding-top:16px}
+  .share-sec h3,.share-first h3{margin:0 0 5px;font-size:14px;font-weight:600;letter-spacing:-.01em}
+  .filebtn{position:relative;overflow:hidden;display:inline-block}
+  .filebtn input{position:absolute;inset:0;opacity:0;cursor:pointer;font-size:0}
   .friend-row .fc{font-size:11.5px;color:var(--muted);flex:0 0 auto}
 
   @media(max-width:680px){
@@ -1957,6 +2689,9 @@ PAGE = r"""<!DOCTYPE html>
     .rail{flex-direction:row;position:static;width:100%;justify-content:center;gap:6px;flex:none}
     .rail .line{width:34px;height:2px}
     .step .lbl{display:none}
+  }
+  @media(max-width:790px){
+    .topline{flex-wrap:wrap}
   }
   @media(max-width:620px){
     .row{flex-direction:column;height:auto}
@@ -1992,38 +2727,62 @@ PAGE = r"""<!DOCTYPE html>
   .pbtn:disabled{opacity:.45;cursor:default}
 
   /* Watchlist bottom sheet */
-  .tally-wl{background:none;border:none;font:inherit;font-size:12.5px;color:var(--muted);cursor:pointer;padding:0;letter-spacing:-.01em}
-  .tally-wl b{color:var(--txt);font-weight:600}
-  .tally-wl:hover{color:var(--txt);text-decoration:underline}
   #wl-overlay{align-items:flex-end;justify-content:center;padding:0}
   .wl-sheet{width:100%;max-width:860px;background:var(--card);border:1px solid var(--line);border-bottom:none;
-            border-radius:22px 22px 0 0;box-shadow:var(--shadow);max-height:86vh;display:flex;flex-direction:column;
-            transform:translateY(100%);transition:transform .42s cubic-bezier(.4,0,.2,1)}
-  .wl-sheet.up{transform:translateY(0)}
+            border-radius:22px 22px 0 0;box-shadow:var(--shadow);height:86vh;display:flex;flex-direction:column;
+            transform:translateY(102%);will-change:transform;transition:transform .38s cubic-bezier(.4,0,.6,1)}
+  .overlay.open>.wl-sheet{transform:none;transition:transform .52s cubic-bezier(.32,.72,0,1)}
   .wl-grip{width:38px;height:5px;border-radius:999px;background:var(--line);margin:10px auto 4px;cursor:pointer;flex:0 0 auto}
   .wl-head{display:flex;align-items:center;justify-content:space-between;padding:4px 22px 12px;flex:0 0 auto}
   .wl-head h2{font-size:19px;font-weight:600;letter-spacing:-.02em;margin:0;display:flex;align-items:center;gap:10px}
-  .wl-cnt{font-size:12px;color:var(--muted);background:var(--gray-tint);padding:2px 9px;border-radius:980px;font-weight:500}
-  .wl-list{overflow-y:auto;padding:2px 18px 22px}
+  .wl-tools{display:flex;align-items:center;gap:8px}
+  .wl-search{position:relative;display:block}
+  .wl-search svg{position:absolute;left:10px;top:50%;width:13px;height:13px;margin-top:-6.5px;color:var(--muted);pointer-events:none}
+  .wl-search input{width:150px;padding:6px 10px 6px 29px;border:none;border-radius:980px;background:var(--gray-tint);color:var(--txt);
+            font:inherit;font-size:12.5px;letter-spacing:-.01em;-webkit-appearance:none;appearance:none;outline:none;transition:width .25s ease}
+  .wl-search input:focus{width:210px}
+  .wl-search input::-webkit-search-cancel-button{-webkit-appearance:none;appearance:none}
+  .wl-tabs{margin:0 22px 11px;flex:0 0 auto;overflow-x:auto;scrollbar-width:none}
+  .wl-tabs::-webkit-scrollbar{display:none}
+  .wl-tabs .seg{display:flex;min-width:max-content}
+  .wl-tabs .seg button{flex:1 1 auto;padding:6px 10px}
+  .wl-list{overflow-y:auto;padding:2px 18px 22px;flex:1 1 auto;min-height:0;transition:opacity .16s ease}
+  .wl-list.swap{opacity:0}
+  img.wl-thumb{opacity:0;transition:opacity .3s ease}
+  img.wl-thumb.in{opacity:1}
   .wl-item{display:flex;gap:13px;padding:13px 2px;border-bottom:1px solid var(--line)}
   .wl-thumb{width:48px;height:72px;border-radius:9px;background:var(--gray-tint);flex:0 0 auto;object-fit:cover;
             display:flex;align-items:center;justify-content:center;color:var(--muted)}
   .wl-thumb svg{width:18px;height:18px}
   .wl-info{flex:1;min-width:0}
   .wl-row1{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}
-  .wl-t{font-size:15px;font-weight:600;letter-spacing:-.01em;min-width:0}
+  .wl-desc{font-size:12.5px;color:var(--muted);letter-spacing:-.01em;line-height:1.5;margin:0 22px 8px;flex:0 0 auto}
+  .wl-t{font-size:15px;font-weight:600;letter-spacing:-.01em;min-width:0;color:inherit;text-decoration:none}
+  .wl-t:hover{text-decoration:underline;text-decoration-thickness:1px;text-underline-offset:3px}
   .wl-t .yr{color:var(--muted);font-weight:400}
   .wl-ic{display:flex;gap:2px;flex:0 0 auto}
-  .wl-ic button,.wl-ic a{background:none;border:none;color:var(--muted);cursor:pointer;padding:5px;border-radius:8px;display:inline-flex;text-decoration:none}
-  .wl-ic button:hover,.wl-ic a:hover{color:var(--txt);background:var(--gray-tint)}
+  .wl-ic button{background:none;border:none;color:var(--muted);cursor:pointer;padding:5px;border-radius:8px;display:inline-flex;text-decoration:none}
+  .wl-ic button:hover{color:var(--txt);background:var(--gray-tint)}
   .wl-ic svg{width:16px;height:16px}
   .wl-g{font-size:12.5px;color:var(--muted);margin:2px 0 9px;letter-spacing:-.01em}
-  .wl-watch{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+  .wl-watch,.wl-done{display:flex;align-items:center;gap:7px;flex-wrap:wrap;min-height:24px}
+  .wl-done{display:none;font-size:12.5px;color:var(--muted);letter-spacing:-.01em}
+  .wl-undo{appearance:none;border:none;background:var(--gray-tint);color:var(--blue);font:inherit;font-size:12px;
+           font-weight:600;line-height:1;padding:6px 13px;border-radius:980px;cursor:pointer}
+  .wl-undo:hover{filter:brightness(1.05)}
+  .wl-msg{font-size:12px;color:var(--coral);letter-spacing:-.01em}
+  /* a row you've acted on: greyed out, still there, one click from coming back */
+  .wl-item.done .wl-thumb,.wl-item.done img.wl-thumb.in,.wl-item.done .wl-t,.wl-item.done .wl-g{opacity:.4;filter:grayscale(1)}
+  .wl-item .wl-thumb,.wl-item .wl-t,.wl-item .wl-g{transition:opacity .2s ease}
+  .wl-item.done .wl-watch{display:none}
+  .wl-item.done .wl-ic{visibility:hidden}
+  .wl-item.done .wl-done{display:flex}
   .wl-watch .lbl{font-size:11.5px;color:var(--muted)}
   .wl-vb{background:transparent;font-size:12px;padding:4px 11px;border-radius:980px;cursor:pointer;border:1px solid currentColor;line-height:1;font-family:inherit}
   .wl-vb.like{color:var(--teal)}
   .wl-vb.meh{color:var(--amber)}
   .wl-vb.dis{color:var(--coral)}
+  .wl-vb.watch{color:var(--violet)}
   .wl-empty{padding:46px 16px;text-align:center;color:var(--muted);font-size:14px;line-height:1.65}
 
   /* Model panel: data -> weights -> train -> results */
@@ -2035,7 +2794,16 @@ PAGE = r"""<!DOCTYPE html>
   .mchip{background:var(--gray-tint);border-radius:10px;padding:7px 11px;font-size:12.5px;display:flex;align-items:center;gap:7px;letter-spacing:-.01em}
   .mchip b{font-weight:600}
   .wdot{width:9px;height:9px;border-radius:50%;flex:0 0 auto}
-  .mnote{font-size:11.5px;color:var(--muted);margin-top:8px;letter-spacing:-.01em}
+  .mnote{font-size:11.5px;color:var(--muted);margin-top:8px;letter-spacing:-.01em;line-height:1.5}
+  .mnote b{color:var(--txt);font-weight:600}
+  /* About: updates */
+  .upd{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 16px}
+  .upd .upd-msg{flex:1 1 100%;font-size:12.5px;color:var(--muted);letter-spacing:-.01em;line-height:1.55}
+  .upd .upd-msg:empty{display:none}
+  .upd .upd-msg b{color:var(--txt);font-weight:600}
+  .upd .upd-msg code{background:var(--gray-tint);padding:1px 6px;border-radius:5px;color:var(--txt)}
+  .upd-bar{flex:1 1 100%;height:6px;border-radius:999px;background:var(--gray-tint);overflow:hidden}
+  .upd-bar i{display:block;height:100%;width:0;border-radius:999px;background:var(--blue);transition:width .3s linear}
   .wgrp{font-size:12px;font-weight:600;margin:12px 0 4px;letter-spacing:-.01em}
   .wgrp.toward{color:var(--teal)}
   .wgrp.away{color:var(--coral)}
@@ -2050,20 +2818,30 @@ PAGE = r"""<!DOCTYPE html>
 
   /* Movie night: the lights go down and a projector takes the card's place */
   .topline{display:flex;justify-content:space-between;align-items:center;gap:12px;margin:0 0 10px;padding:0 8px}
+  .tl-left{display:flex;align-items:center;gap:8px;min-width:0}
+  .tl-icons{display:flex;align-items:center;gap:8px}
+  .icbtn{appearance:none;border:none;background:var(--gray-tint);color:var(--txt);width:29px;height:29px;border-radius:50%;padding:0;
+         display:inline-flex;align-items:center;justify-content:center;cursor:pointer;flex:0 0 auto}
+  .icbtn:hover{filter:brightness(1.05)}
+  .icbtn svg{width:15px;height:15px}
+  .ghost.on{background:var(--blue);color:#fff}
   .nightctl{display:flex;align-items:center;gap:8px;flex:0 0 auto}
   .nlabel{font-size:12.5px;color:var(--muted);letter-spacing:-.01em}
   .lswitch{appearance:none;width:46px;height:26px;border-radius:980px;border:1px solid var(--line);
            background:var(--gray-tint);position:relative;cursor:pointer;padding:0;transition:background .3s ease}
   .lswitch .knob{position:absolute;top:2.5px;left:3px;width:19px;height:19px;border-radius:50%;
-           background:var(--card);box-shadow:0 1px 4px rgba(0,0,0,.35);transition:left .3s cubic-bezier(.4,0,.2,1)}
+           background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.35);transition:left .3s cubic-bezier(.4,0,.2,1)}
   .lswitch.on{background:var(--violet);border-color:var(--violet)}
   .lswitch.on .knob{left:23px}
   body.night{background:#0b0b0d}
   body.night::after{content:'';position:fixed;inset:0;z-index:1;pointer-events:none;
            background:radial-gradient(ellipse at 50% 28%, transparent 35%, rgba(0,0,0,.6) 100%)}
   body.night .bar{opacity:.3}
-  body.night .tally{opacity:0;pointer-events:none;transition:opacity .5s ease}
+  .tl-left{transition:opacity .5s ease}
+  body.night .tl-left{opacity:0;pointer-events:none}
   body.night .nlabel{color:#b9b5aa}
+  body.night .nightctl .ghost:not(.on),body.night .nightctl .icbtn{background:#26262b;color:#d8d4c9}
+  body.night .nightctl{position:relative;z-index:2}
   .night-wrap{position:relative;z-index:2}
   .screen-frame{background:#141416;border:1px solid #29292e;border-radius:26px;padding:30px;
            box-shadow:0 40px 90px -30px rgba(0,0,0,.9)}
@@ -2089,7 +2867,7 @@ PAGE = r"""<!DOCTYPE html>
   .proj h1 .yr{font-weight:400;opacity:.55}
   .proj .pmeta{font-size:13.5px;opacity:.65;margin-bottom:10px;letter-spacing:-.01em}
   .proj .ptier{font-size:13px;font-weight:600;margin-bottom:4px;letter-spacing:-.01em}
-  .proj .pscores{font-size:12px;opacity:.6;letter-spacing:-.01em}
+  .proj .pscores{font-size:12px;color:rgba(39,34,25,.65);letter-spacing:-.01em}
   .proj .pidle{font-size:15px;opacity:.55;line-height:1.7;max-width:380px;margin:0 auto}
   .proj a{color:inherit}
   .night-panel{margin-top:14px;background:#141416;border:1px solid #29292e;border-radius:18px;
@@ -2103,6 +2881,8 @@ PAGE = r"""<!DOCTYPE html>
   .night-panel .ghost{background:#26262b;color:#d8d4c9}
   .np-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
   .night-panel .note{color:#8d897f}
+  .night-panel .tip{background:#34343b;color:#cfccc2}
+  .night-wrap .tip::after{background:#efece2;color:#1d1d1f}
   .npx{margin-left:7px;opacity:.45;font-size:13px;line-height:1;display:inline-block}
   .npf:hover .npx{opacity:.9}
   .npx.arm{opacity:1;color:var(--coral);font-size:11px;font-weight:600}
@@ -2111,12 +2891,29 @@ PAGE = r"""<!DOCTYPE html>
   .night-panel .seg button.on{color:#fff}
   .proj .pwhy{font-size:12px;opacity:.55;letter-spacing:-.01em;margin-top:3px}
   .proj .pscores + .pwhy{margin-top:9px}
+
+  /* Phones (kept last, so it wins over the rules above) */
+  @media(max-width:620px){
+    body{overflow-x:clip}                      /* hidden tooltips must not widen the page */
+    .topline{gap:8px;justify-content:flex-start;padding:0}
+    .nightctl{display:contents}                /* its buttons flow on after the ones on the left */
+    .nlabel{margin-left:auto}
+    body.night .nightctl>*{position:relative;z-index:2}
+    .wl-search input,.wl-search input:focus{width:130px}
+    .wl-tabs .seg button{flex:0 0 auto}
+  }
 </style></head>
 <body>
   <div class="page">
     <div class="topline">
-      <div class="tally" id="tally" style="text-align:left"></div>
-      <div class="nightctl"><button class="ghost" id="about-btn">About</button><button class="ghost" id="pair-btn" hidden>Pair a phone</button><span class="nlabel">Movie night</span><button class="lswitch" id="night-switch" aria-label="Toggle movie night" title="Movie night: one film for you and your buddies"><span class="knob"></span></button></div>
+      <div class="tl-left">
+        <button class="ghost" id="open-lists" title="The films you liked, saved, and more">My lists</button>
+        <div class="tl-icons">
+          <button class="icbtn" id="open-edit" title="Find a movie and add it to a list" aria-label="Find a movie"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 21 21"/></svg></button>
+          <button class="icbtn" id="open-export" title="Share your taste, or add a friend's" aria-label="Share with friends"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V3.5"/><path d="M8 7l4-4 4 4"/><path d="M8 11H6a1.5 1.5 0 0 0-1.5 1.5v7A1.5 1.5 0 0 0 6 21h12a1.5 1.5 0 0 0 1.5-1.5v-7A1.5 1.5 0 0 0 18 11h-2"/></svg></button>
+        </div>
+      </div>
+      <div class="nightctl"><button class="ghost" id="open-providers" title="Show only films you can stream">Where you watch</button><button class="ghost" id="about-btn">About</button><button class="icbtn" id="pair-btn" title="Use Tastebuds on your phone or tablet" aria-label="Pair a phone" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="6.5" y="2.5" width="11" height="19" rx="2.6"/><path d="M11 18.3h2"/></svg></button><span class="nlabel">Movie night</span><button class="lswitch" id="night-switch" aria-label="Toggle movie night" title="Movie night: one film for you and your buddies"><span class="knob"></span></button></div>
     </div>
     <div class="flip-wrap" id="flipwrap">
      <div class="flip" id="flip">
@@ -2128,14 +2925,11 @@ PAGE = r"""<!DOCTYPE html>
             <span class="wnum">1</span>
             <div class="win-title">Rate Movies</div>
             <button class="ghost" id="open-settings">Channels</button>
-            <button class="ghost" id="open-edit">Find a movie</button>
-            <button class="ghost" id="open-providers">Where you watch</button>
-            <button class="ghost" id="open-export">Share</button>
           </div>
           <button class="flipbtn" id="to-rec">Get recommendations<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M13 5l7 7-7 7"/><path d="M20 12H4"/></svg></button>
         </div>
         <div id="card"><div class="msg">Loading.</div></div>
-        <div class="cardfoot"><span class="tip edge" id="verdict-tip-rate">i</span><button class="undo" id="undo"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;margin-right:5px"><path d="M9 14 4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-2"/></svg>Undo last action</button></div>
+        <div class="cardfoot"><span class="tip edge" id="verdict-tip-rate">i</span><span class="foot-msg" id="rate-msg" role="status"></span><button class="undo" id="undo"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;margin-right:5px"><path d="M9 14 4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-2"/></svg>Undo last action</button></div>
       </div>
       </div>
 
@@ -2148,7 +2942,6 @@ PAGE = r"""<!DOCTYPE html>
             <select class="prof-select" id="profile-select"><option value="you">Your taste</option></select>
             <span class="win-sub" id="using-label">using</span>
             <button class="ghost" id="open-model">Model</button>
-            <button class="ghost" id="open-friends">Friends</button>
           </div>
           <button class="flipbtn teal" id="to-rate"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5l-7 7 7 7"/><path d="M4 12h16"/></svg>Rate movies</button>
         </div>
@@ -2158,11 +2951,11 @@ PAGE = r"""<!DOCTYPE html>
             <button data-x="0.45" class="on">Balanced</button>
             <button data-x="0.85">Exploratory</button>
           </div>
-          <span class="tip" data-tip="Safe shows the highest-confidence picks. Balanced mixes in some variety. Exploratory leans into less-mainstream surprises.">i</span>
+          <span class="tip below" data-tip="Safe: the films you're most likely to enjoy.&#10;&#10;Balanced: mostly safe choices, with some variety.&#10;&#10;Exploratory: takes more chances, so expect some surprises.">i</span>
           <span class="win-sub" id="rec-meta"></span>
         </div>
         <div id="rec-body"></div>
-        <div class="cardfoot"><span class="tip edge" id="verdict-tip-rec">i</span><button class="undo" id="rec-undo"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;margin-right:5px"><path d="M9 14 4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-2"/></svg>Undo last action</button></div>
+        <div class="cardfoot"><span class="tip edge" id="verdict-tip-rec">i</span><span class="foot-msg" id="rec-msg" role="status"></span><button class="undo" id="rec-undo"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;margin-right:5px"><path d="M9 14 4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-2"/></svg>Undo last action</button></div>
         <div class="rec-foot"><button class="refresh-btn" id="do-recs"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v5h-5"/></svg>Next recommendation</button></div>
       </div>
       </div>
@@ -2184,23 +2977,24 @@ PAGE = r"""<!DOCTYPE html>
           <div class="seg" id="night-combine">
             <button data-c="least_misery" class="on">Nobody suffers</button>
             <button data-c="average">Crowd pleaser</button>
-            <button data-c="avg_no_misery">With a floor</button>
+            <button data-c="avg_no_misery">Best of both</button>
           </div>
-          <span class="tip" data-tip="How everyone's scores merge into one pick. Nobody suffers ranks films by their LOWEST fan, so no one gets a film they'd hate. Crowd pleaser ranks by the average — highest overall enthusiasm. With a floor averages too, but any film someone scores very low sinks to the back.">i</span>
+          <span class="tip" data-tip="What matters most when you don't all like the same films?&#10;&#10;Nobody suffers: avoids films that anyone here would dislike.&#10;&#10;Crowd pleaser: picks the film with the most excitement overall, even if one person isn't keen.&#10;&#10;Best of both: picks the crowd favorite, but keeps films that someone would really dislike for last.&#10;&#10;A film that's on someone's watchlist gets a head start.">i</span>
         </div>
         <div class="np-actions">
           <button class="primarybtn" id="night-pick">Start the projector</button>
-          <button class="ghost" id="night-providers">Where you watch</button>
           <span class="note" id="night-note"></span>
         </div>
       </div>
     </div>
   </div>
 
+  <div id="dim"></div>
+
   <div class="overlay" id="overlay">
     <div class="panel" id="panel">
       <div class="phead"><h2>Channels</h2><button class="x" id="close-settings">&times;</button></div>
-      <p class="desc">The pools your movies are drawn from. Add as many as you like — your taste model ranks whatever they bring in.</p>
+      <p class="desc">Channels decide which films Tastebuds shows you. Add as many as you like, and switch them on or off at any time.</p>
       <div id="ch-list"></div>
       <div class="addlabel">Add a channel</div>
       <div id="add-cards">
@@ -2232,6 +3026,21 @@ PAGE = r"""<!DOCTYPE html>
           </div>
         </div>
 
+        <div class="acard" id="card-festival">
+          <div class="ahead"><svg class="tic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="9" r="5.5"/><path d="M8.6 13.5 7 21l5-2.6L17 21l-1.6-7.5"/></svg>Festival or award<svg class="chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg></div>
+          <div class="abody">
+            <div class="fld"><label>Choose one, or search for another</label><div class="gpick" id="f-quick"></div></div>
+            <div class="fld"><input id="f-q" placeholder="e.g. Sundance, Viennale, Golden Globe Awards" autocomplete="off" aria-label="Search festivals and awards"></div>
+            <div class="picker" id="f-res"></div>
+            <div class="note" id="f-note" role="status" style="margin:0 0 10px"></div>
+            <div id="f-picked" hidden>
+              <div class="fld"><label>Films that were</label><div class="seg" id="f-level"><button data-v="shown" class="on">Shown</button><button data-v="nominated">Nominated</button><button data-v="won">Awarded</button></div></div>
+              <button class="pbtn primary" id="f-add" style="width:100%">Add channel</button>
+            </div>
+            <div class="note">Festival information comes from <a class="link" style="font-size:inherit" href="https://www.wikidata.org" target="_blank" rel="noopener">Wikidata</a>, which is written by volunteers. Some films may be missing.</div>
+          </div>
+        </div>
+
         <div class="acard" id="card-keyword">
           <div class="ahead"><svg class="tic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20.6 13.4 12.8 21.2a1.8 1.8 0 0 1-2.6 0L3 14V4h10l7.6 7.4a1.8 1.8 0 0 1 0 2z"/><circle cx="7.5" cy="7.5" r="1.4"/></svg>Keyword<svg class="chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg></div>
           <div class="abody">
@@ -2247,8 +3056,7 @@ PAGE = r"""<!DOCTYPE html>
         </div>
 
       <label class="shortlist-row"><input type="checkbox" id="show-shortlist">
-        <span>Also re-show films marked <b>Not seen</b> — your 0-shortlist re-enters the
-        cards here, so you can re-decide (rate, watchlist) without duplicates.</span></label>
+        <span>Show films I marked <b>Not seen</b> again, in case I've watched them since.</span></label>
 
       </div>
       <div class="prow">
@@ -2261,7 +3069,7 @@ PAGE = r"""<!DOCTYPE html>
   <div class="overlay" id="edit-overlay">
     <div class="panel" id="edit-panel">
       <div class="phead"><h2>Find a movie</h2><button class="x" id="close-edit">&times;</button></div>
-      <p class="desc">Search TMDb or your own library. Add a new film with a status, or change the status of one you've already logged.</p>
+      <p class="desc">Search for any film to add it to one of your lists, or to change a rating you gave before.</p>
       <div class="fld"><input id="edit-q" placeholder="Search by title…" autocomplete="off"></div>
       <div id="edit-results"></div>
     </div>
@@ -2270,36 +3078,37 @@ PAGE = r"""<!DOCTYPE html>
   <div class="overlay" id="model-overlay">
     <div class="panel" id="model-panel">
       <div class="phead"><h2>Model</h2><button class="x" id="close-model">&times;</button></div>
-      <p class="desc">Tune how strongly each reaction trains your taste model. Your data, your weights, your model.</p>
+      <p class="desc">Your model is what Tastebuds has learned about your taste. It keeps itself up to date as you rate films. Here you can adjust it and see how well it works.</p>
 
-      <div class="mstage">1 &middot; Your data — what's feeding it</div>
+      <div class="mstage">1 &middot; What it learns from</div>
       <div class="mchips" id="model-data"></div>
-      <div class="mnote">Not seen &amp; watchlist aren't used — they're unwatched.</div>
+      <div class="mnote">Not seen and Watchlist don't count, because you haven't watched those films yet.</div>
 
       <div class="mflow">&#8595;</div>
 
-      <div class="mstage-row"><div class="mstage" style="margin-bottom:0">2 &middot; Weights — how strongly each reaction counts</div><button class="mreset" id="w-reset">Reset</button></div>
-      <div class="wgrp toward">Pulls toward your taste</div>
+      <div class="mstage-row"><div class="mstage" style="margin-bottom:0">2 &middot; How much each rating counts</div><button class="mreset" id="w-reset">Reset</button></div>
+      <div class="wgrp toward">Suggest more films like these</div>
       <div class="wrow"><span class="wdot" style="background:var(--teal)"></span><span class="wnm">Liked</span><input type="range" id="w-like" min="0" max="2" step="0.1"><span class="wv" id="wv-like"></span></div>
-      <div class="wgrp away">Pushes away</div>
+      <div class="wgrp away">Suggest fewer films like these</div>
       <div class="wrow"><span class="wdot" style="background:var(--amber)"></span><span class="wnm">Indifferent</span><input type="range" id="w-meh" min="0" max="2" step="0.1"><span class="wv" id="wv-meh"></span></div>
       <div class="wrow"><span class="wdot" style="background:var(--coral)"></span><span class="wnm">Disliked</span><input type="range" id="w-dis" min="0" max="2" step="0.1"><span class="wv" id="wv-dis"></span></div>
       <div class="wrow"><span class="wdot" style="background:var(--graphite)"></span><span class="wnm">Not interested</span><input type="range" id="w-ni" min="0" max="2" step="0.1"><span class="wv" id="wv-ni"></span></div>
-      <div class="mnote">Strength only — the direction is fixed by the reaction. &times;1.0 = full strength, &times;0 = ignore it.</div>
+      <div class="mnote">&times;1.0 is full strength, &times;2.0 counts double, and &times;0 ignores those films. Changes apply when you press Train.</div>
       <div class="mwarn" id="w-warn"></div>
 
       <div class="mflow">&#8595;</div>
 
-      <div class="mstage">3 &middot; Which model ranks your films</div>
+      <div class="mstage">3 &middot; How it picks films</div>
       <div class="seg mseg" id="model-pref">
         <button data-p="auto" class="on">Auto</button>
         <button data-p="similarity">Similarity</button>
         <button data-p="linear">Linear</button>
         <button data-p="fm">FM</button>
       </div>
-      <div class="mnote">Auto lets cross-validation decide: the factorization machine (which adds
-        feature-pair interactions) takes over only when it clearly beats the linear model.
-        Pick one to override — your data, your model, your call.</div>
+      <div class="mnote"><b>Auto</b> tests Linear and FM on your own ratings and uses the better one. Best for most people.<br>
+        <b>Similarity</b> suggests films like the ones you liked.<br>
+        <b>Linear</b> learns which genres, people, and themes you enjoy, one by one.<br>
+        <b>FM</b> also learns combinations, such as English-language and Animation together.</div>
 
       <div class="mflow">&#8595;</div>
 
@@ -2308,35 +3117,36 @@ PAGE = r"""<!DOCTYPE html>
 
       <div class="mflow">&#8595;</div>
 
-      <div class="mstage">5 &middot; Results</div>
-      <div id="train-out"><div class="ml-msg">Press <b>Train</b> to see your model's quality and what drives it.</div></div>
+      <div class="mstage">5 &middot; How well it works</div>
+      <div id="train-out"><div class="ml-msg">Press <b>Train model</b> to see how well Tastebuds knows your taste.</div></div>
     </div>
   </div>
 
   <div class="overlay" id="export-overlay">
-    <div class="panel" id="export-panel">
-      <div class="phead"><h2>Share your library</h2><button class="x" id="close-export">&times;</button></div>
-      <p class="desc">Export your taste to a small file you can send a friend: your <b>liked</b> and <b>disliked</b> films, your <b>watchlist</b>, and (once trained) your <b>taste model</b>. They import it under Recommendations → <b>Friends</b> — for recommendations from your taste, and for <b>Movie night</b>.</p>
-      <div class="fld"><label>Your name (optional — shown to friends)</label><input id="share-name" placeholder="e.g. Vlad" autocomplete="off"></div>
-      <button class="primarybtn" id="do-export">Export my taste</button>
-      <span class="note" id="export-note"></span>
-    </div>
-  </div>
-
-  <div class="overlay" id="friends-overlay">
-    <div class="panel" id="friends-panel">
-      <div class="phead"><h2>Friends</h2><button class="x" id="close-friends">&times;</button></div>
-      <p class="desc">Import a friend's exported likes — <b>one database per friend</b>. Then switch whose taste you recommend from with the <b>“from”</b> menu in this window's header.</p>
-      <div class="fld"><label>Import a friend's likes (.json)</label><input type="file" id="friend-file" accept=".json,application/json"></div>
-      <div class="note" id="friend-import-note"></div>
-      <div id="friends-list" style="margin-top:10px"></div>
+    <div class="panel" id="export-panel" style="max-width:480px">
+      <div class="phead"><h2>Share with friends</h2><button class="x" id="close-export">&times;</button></div>
+      <p class="desc">Swap taste files with a friend. Then you can get ideas from each other's favorites, and plan a <b>Movie night</b> together.</p>
+      <div class="share-first">
+        <h3>Share your taste</h3>
+        <p class="desc">Save a small file and send it to your friend. It contains your lists and what Tastebuds has learned about your taste.</p>
+        <div class="fld"><label>Your name (optional, shown to your friend)</label><input id="share-name" placeholder="e.g. Vlad" autocomplete="off"></div>
+        <button class="pbtn primary" id="do-export">Save my taste file</button>
+        <div class="note" id="export-note" role="status"></div>
+      </div>
+      <div class="share-sec">
+        <h3>Add a friend</h3>
+        <p class="desc">Choose the file your friend sent you. It ends in .json.</p>
+        <label class="pbtn cancel filebtn">Choose a file<input type="file" id="friend-file" accept=".json,application/json" aria-label="Choose your friend's file"></label>
+        <div class="note" id="friend-import-note" role="status"></div>
+        <div id="friends-list" style="margin-top:6px"></div>
+      </div>
     </div>
   </div>
 
   <div class="overlay" id="providers-overlay">
     <div class="panel" id="providers-panel">
       <div class="phead"><h2>Where you watch</h2><button class="x" id="close-providers">&times;</button></div>
-      <p class="desc">Pick your country and the streaming services you have. New films you <b>discover</b> — in both the rater and the recommender — are then limited to titles you can actually stream. Leave it off to see everything.</p>
+      <p class="desc">Choose your country and the streaming services you have. Tastebuds then shows only films you can stream there, in Rate Movies, Recommendations, and Movie night. Your own lists always show everything.</p>
       <div class="fld" style="max-width:240px"><label>Country (2-letter code)</label><input id="prov-region" placeholder="e.g. AT, US, GB" autocomplete="off" maxlength="2" style="text-transform:uppercase"></div>
       <div class="note" id="prov-note">Enter a country code to load its services.</div>
       <div class="prov-grid" id="prov-grid"></div>
@@ -2428,6 +3238,12 @@ PAGE = r"""<!DOCTYPE html>
       <div class="phead"><h2>About Tastebuds</h2><button class="x" id="close-about">&times;</button></div>
       <p class="desc">Version <span id="about-ver"></span>. A movie rater and recommender that keeps
         everything on your own computer.</p>
+      <div class="upd" id="about-update" hidden>
+        <div class="upd-msg" id="upd-msg" role="status"></div>
+        <div class="upd-bar" id="upd-bar" hidden><i></i></div>
+        <button class="pbtn cancel" id="upd-btn">Check for updates</button>
+        <a class="link" id="upd-link" style="font-size:12.5px" href="#" target="_blank" rel="noopener" hidden>What's new</a>
+      </div>
       <div id="about-data" hidden>
         <p class="desc">Your ratings, watchlist, and settings are plain files in<br>
           <span id="about-dir" style="word-break:break-all;color:var(--txt)"></span></p>
@@ -2446,9 +3262,16 @@ PAGE = r"""<!DOCTYPE html>
     <div class="wl-sheet" id="wl-sheet">
       <div class="wl-grip" id="wl-grip"></div>
       <div class="wl-head">
-        <h2><span id="wl-title">Watchlist</span> <span class="wl-cnt" id="wl-cnt"></span></h2>
-        <button class="x" id="wl-close">&times;</button>
+        <h2>My lists</h2>
+        <div class="wl-tools">
+          <label class="wl-search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 21 21"/></svg><input id="wl-q" type="search" placeholder="Search" autocomplete="off" aria-label="Search in this list"></label>
+          <button class="x" id="wl-close" aria-label="Close">&times;</button>
+        </div>
       </div>
+      <div class="wl-tabs"><div class="seg" id="wl-seg">
+        <button data-k="watch">Watchlist</button><button data-k="3">Liked</button><button data-k="2">Indifferent</button><button data-k="1">Disliked</button><button data-k="0">Not seen</button><button data-k="ni">Not interested</button>
+      </div></div>
+      <p class="wl-desc" id="wl-desc" role="status"></p>
       <div class="wl-list" id="wl-list"></div>
     </div>
   </div>
@@ -2457,7 +3280,12 @@ PAGE = r"""<!DOCTYPE html>
 const TOKEN='__CW_TOKEN__';
 const _origFetch = window.fetch.bind(window);
 window.fetch = (u, o)=>{ o = o || {}; if(typeof u === 'string' && u.indexOf('/api') === 0){ o.headers = Object.assign({}, o.headers || {}, {'X-Token': TOKEN}); } return _origFetch(u, o); };
-let current = null, busy = false, settingsOpen = false, editOpen = false, editTimer = null, modelOpen = false, exportOpen = false, friendsOpen = false, providersOpen = false;
+(function(){                       // the background dims while any panel or list is open
+  const dim=document.getElementById('dim'), all=[...document.querySelectorAll('.overlay')];
+  const mo=new MutationObserver(()=>dim.classList.toggle('on', all.some(o=>o.classList.contains('open'))));
+  all.forEach(o=>mo.observe(o,{attributes:true, attributeFilter:['class']}));
+})();
+let current = null, busy = false, settingsOpen = false, editOpen = false, editTimer = null, modelOpen = false, exportOpen = false, providersOpen = false;
 const STYLES = {
   popular:   {sort:"popularity.desc",   vote_count_gte:60,  vote_avg_gte:6.0},
   acclaimed: {sort:"vote_average.desc",  vote_count_gte:100, vote_avg_gte:7.0},
@@ -2470,33 +3298,37 @@ let addStyle = "popular";
 
 function esc(s){ const d=document.createElement('div'); d.textContent=s||''; return d.innerHTML; }
 function escAttr(s){ return String(s==null?'':s).replace(/"/g,'%22'); }
-function tip(t){ return '<span class="tip" data-tip="'+t+'">i</span>'; }
-const MODE_TIP='Trained model = learned from your ratings: a linear model, or a factorization machine (which adds feature-pair interactions) once it clearly beats the linear model in cross-validation. Similarity = cold-start ranking by closeness to films you liked. The model switch above overrides the automatic choice everywhere — recommendations and Movie night.';
-const AUC_TIP='ROC-AUC: the chance the model ranks a film you would like above one you would not. 0.5 is a coin flip, 1.0 is perfect.';
-const AP_TIP='Average precision: how well the very top-scored films are ones you would actually like. Rewards putting good picks first.';
-const DRV_TIP='The features that most push a film up (toward like) or down, learned from your ratings. Scale features like "longer films" or "more popular films" read as "the more of it, the stronger the push". Entries with a small x (e.g. "English-language × Animation") are feature-pair interactions the factorization machine learned — corrections to the averages, like "English films, but animated: different story".';
-const SCORE_TIP='How well this film matches your taste. With a trained model it is your estimated chance of liking it; otherwise it is a relative match within this batch.';
+function tip(t){ return '<span class="tip" data-tip="'+esc(t).replace(/"/g,'&quot;')+'">i</span>'; }
+const MODE_TIP='How Tastebuds is choosing films for you right now. To change it, use step 3 above. Your choice also applies to Movie night.';
+const AUC_TIP='Tastebuds hides some of your ratings and tries to guess them. Given one film you liked and one you didn\'t, this is how often it puts the right one first. Flipping a coin would get 50%.';
+const AP_TIP='ROC-AUC and average precision are standard ways to score predictions. Closer to 1 is better.';
+const DRV_TIP='What matters most in your recommendations, learned from your ratings. Green moves a film up, coral moves it down. A pair such as "English-language × Animation" counts when a film is both.';
+const SCORE_TIP='How likely you are to enjoy this film, based on your ratings. Until you\'ve rated enough films, it shows how this film compares with the others in this batch.';
+const NIGHT_TIP='How high this film ranks for each person among tonight\'s options. 100% means it\'s their favorite of the bunch.';
 
-function setTally(s){
-  if(s) window._lastStats = s;
-  const el = document.getElementById('tally');
-  if(s){
-    el.innerHTML =
-      '<button class="tally-wl" onclick="openListSheet(\'3\')" title="View the films you liked">Liked <b>'+s['3']+'</b></button> &middot; ' +
-      'Indifferent <b>'+s['2']+'</b> &middot; ' +
-      '<button class="tally-wl" onclick="openListSheet(\'1\')" title="View the films you disliked">Disliked <b>'+s['1']+'</b></button> &middot; ' +
-      'Not seen <b>'+s['0']+'</b> &middot; ' +
-      '<button class="tally-wl" onclick="openListSheet(\'watch\')" title="View your watchlist">Watchlist <b>'+s['watch']+'</b></button>';
-  } else { el.innerHTML=''; }
+/* A short message in a window's footer that clears itself. */
+const sayTimers={};
+function say(id, text){
+  const el=document.getElementById(id); if(!el) return;
+  el.textContent=text; clearTimeout(sayTimers[id]);
+  sayTimers[id]=setTimeout(()=>{ el.textContent=''; }, 3500);
 }
+function tmdbUrl(m){ return /^https?:\/\//.test(m.link||'') ? m.link : 'https://www.themoviedb.org/movie/'+m.id; }
+
+function setTally(s){ if(s) window._lastStats = s; }   // the counts live inside each list and the Model panel
 
 function render(d){
   if(d && d.stats) setTally(d.stats);
   const card = document.getElementById('card');
   if(d && d.error === 'auth'){
-    card.innerHTML='<div class="msg">No valid TMDb API key found.<br><br>'+
-      'Put your key in a file named <code>tmdb_key.txt</code> next to the script, '+
-      'or run <code>export TMDB_API_KEY=your_key</code>, then restart.</div>';
+    card.innerHTML='<div class="msg">Tastebuds needs a key from The Movie Database (TMDb).<br>'+
+      'There isn\'t one yet, or the one you have no longer works.<br><br>'+
+      '<button class="pbtn primary" onclick="openKeyEntry()">Enter a key</button></div>';
+    current=null; return;
+  }
+  if(d && d.error === 'unreachable'){
+    card.innerHTML='<div class="msg">Can\'t reach Tastebuds.<br>On a phone or tablet, check that your computer is on and on the same Wi-Fi.<br><br>'+
+      '<button class="pbtn cancel" onclick="loadNext()">Try again</button></div>';
     current=null; return;
   }
   if(d && d.error === 'network'){
@@ -2504,12 +3336,18 @@ function render(d){
       (d.detail?'<br><br><span style="font-size:12px;opacity:.6">'+esc(d.detail)+'</span>':'')+'</div>';
     current=null; return;
   }
+  if(d && d.error === 'festival'){
+    card.innerHTML='<div class="msg"><div class="dots" style="justify-content:center"><span></span><span></span><span></span></div>'+
+      'Looking up the films of '+esc(d.detail||'your festival')+'.<br>This can take a minute the first time.</div>';
+    current=null; clearTimeout(window._festTimer);
+    window._festTimer=setTimeout(()=>{ if(!current && !busy) loadNext(); }, 4000); return;
+  }
   if(d && d.error === 'nochannels'){
-    card.innerHTML='<div class="msg">No channels are enabled.<br>Open <b>Channels</b> and switch at least one on.</div>';
+    card.innerHTML='<div class="msg">All your channels are off, or you don\'t have any yet.<br>Open <b>Channels</b> to add one or switch one on.</div>';
     current=null; return;
   }
   if(!d || !d.movie){
-    card.innerHTML='<div class="msg">No more candidates right now.<br>Try again in a moment, or widen your channels.</div>';
+    card.innerHTML='<div class="msg">No more films right now.<br>Try again in a moment, or add another channel.</div>';
     current=null; return;
   }
   const m = d.movie; current = m;
@@ -2539,46 +3377,51 @@ function render(d){
    '</div>';
 }
 
-/* Verdict tooltips — the single source of truth for what each button does with
-   the user's data, shown via the single "i" in each window's footer.
+/* Verdict tooltips — the single source of truth for what each button does,
+   shown via the single "i" in each window's footer. Plain English only.
    IF A VERDICT'S BEHAVIOR EVER CHANGES, update in the same commit:
    (1) these texts, (2) the README (Features list + Files table + movie-night
    section), (3) the movies.md legend template near the top of this file. */
 const TIP={
- like:'Liked - saves to movies.md as 3. Trains your model toward films like this.',
- meh:'Indifferent - saves to movies.md as 2. A mild push away for your model (strength adjustable in the Model panel).',
- dis:'Disliked - saves to movies.md as 1. Pushes your model away from films like this.',
- skip:'Not seen - saves to movies.md as 0, your shortlist of films to maybe watch. Not used for training. By default it is not shown here again; re-enable in Channels.',
- watch:'Add to Watchlist - saves to watchlist.md. Not used for training. Open it from the Watchlist count above the card; it also feeds Movie night.',
- ni:'Not interested - saves to not-interested.md. Never shown again, and gently trains your model away (strength adjustable in the Model panel).'
+ like:'Liked: you\'ve seen it and enjoyed it. Tastebuds suggests more films like it.',
+ meh:'Indifferent: you\'ve seen it, but it didn\'t stay with you. Tastebuds suggests slightly fewer films like it.',
+ dis:'Disliked: you\'ve seen it and didn\'t enjoy it. Tastebuds suggests fewer films like it.',
+ skip:'Not seen: you haven\'t watched it. This doesn\'t affect your recommendations. The film won\'t come up here again unless you turn that on in Channels.',
+ watch:'Add to Watchlist: saves it for later. This doesn\'t affect your recommendations, but Movie night looks at watchlists first.',
+ ni:'Not interested: hides this film for good. Tastebuds suggests slightly fewer films like it.'
 };
+const TIP_END='To see your films, click My lists at the top. Everything is saved in plain files on your computer. About shows you where.';
 document.getElementById('verdict-tip-rate').setAttribute('data-tip',
-  'What each button does with your data:\n\n'+[TIP.like,TIP.meh,TIP.dis,TIP.skip,TIP.watch].join('\n\n'));
+  [TIP.like,TIP.meh,TIP.dis,TIP.skip,TIP.watch,TIP_END].join('\n\n'));
 document.getElementById('verdict-tip-rec').setAttribute('data-tip',
-  'What each button does with your data:\n\n'+[TIP.like,TIP.meh,TIP.dis,TIP.ni,TIP.watch].join('\n\n'));
+  [TIP.like,TIP.meh,TIP.dis,TIP.ni,TIP.watch,TIP_END].join('\n\n'));
 
 function showShortlist(){ try{ return localStorage.getItem('showShortlist')==='1'; }catch(e){ return false; } }
 async function loadNext(){
   busy=true;
-  const r = await fetch('/api/next'+(showShortlist()?'?shortlist=1':'')); const d = await r.json();
-  render(d); busy=false;
+  try{
+    const r = await fetch('/api/next'+(showShortlist()?'?shortlist=1':'')); render(await r.json());
+  }catch(e){ render({error:'unreachable'}); }
+  busy=false;
 }
-async function rate(v){
+async function saveCard(url, body){
   if(busy||!current||settingsOpen) return; busy=true;
-  await fetch('/api/rate',{method:'POST',headers:{'Content-Type':'application/json'},
-              body:JSON.stringify({rating:v, movie:current})});
+  try{
+    const r = await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    if(!r.ok) throw new Error();
+  }catch(e){ busy=false; say('rate-msg','That didn’t save. Please try again.'); return; }   // keep the card
   await loadNext();
 }
-async function watch(){
-  if(busy||!current||settingsOpen) return; busy=true;
-  await fetch('/api/watchlist',{method:'POST',headers:{'Content-Type':'application/json'},
-              body:JSON.stringify({movie:current})});
-  await loadNext();
-}
+function rate(v){ return saveCard('/api/rate',{rating:v, movie:current}); }
+function watch(){ return saveCard('/api/watchlist',{movie:current}); }
 async function undo(){
   if(busy||settingsOpen) return; busy=true;
-  const r = await fetch('/api/undo',{method:'POST'}); const d = await r.json();
-  render(d); busy=false;
+  try{
+    const r = await fetch('/api/undo',{method:'POST'}); if(!r.ok) throw new Error();
+    const d = await r.json();
+    if(d.nothing) say('rate-msg','Nothing to undo.'); else render(d);
+  }catch(e){ say('rate-msg','That didn’t work. Please try again.'); }
+  busy=false;
 }
 
 /* ---- Channels panel (kinds: genre / movie / person / keyword) ---- */
@@ -2591,15 +3434,17 @@ const ICN = {
   genre:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.4"/><rect x="14" y="3" width="7" height="7" rx="1.4"/><rect x="14" y="14" width="7" height="7" rx="1.4"/><rect x="3" y="14" width="7" height="7" rx="1.4"/></svg>',
   movie:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2.4"/><path d="M3 9.5h18M8.5 4v16"/></svg>',
   person:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="8.5" r="3.7"/><path d="M5 20c0-3.6 3.2-5.5 7-5.5s7 1.9 7 5.5"/></svg>',
+  festival:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="9" r="5.5"/><path d="M8.6 13.5 7 21l5-2.6L17 21l-1.6-7.5"/></svg>',
   keyword:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20.6 13.4 12.8 21.2a1.8 1.8 0 0 1-2.6 0L3 14V4h10l7.6 7.4a1.8 1.8 0 0 1 0 2z"/><circle cx="7.5" cy="7.5" r="1.4"/></svg>'
 };
 const EDIT_SVG='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2 2 0 0 1 3 3L7.3 18.7 3 20l1.3-4.3z"/></svg>';
 const TRASH_SVG='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V4h6v3M18 7l-1 13H7L6 7"/></svg>';
 
 function genreName(id){ const g=genreList.find(x=>x.id===id); return g?g.name:('#'+id); }
-function dispKind(c){ if(c.kind==='movie')return 'movie'; if(c.kind==='person')return 'person'; if((c.keywords||[]).length) return 'keyword'; return 'genre'; }
+function dispKind(c){ if(c.kind==='movie')return 'movie'; if(c.kind==='person')return 'person'; if(c.kind==='festival')return 'festival'; if((c.keywords||[]).length) return 'keyword'; return 'genre'; }
 function chSummary(c){
-  if(c.kind==='movie') return 'Seed film';
+  if(c.kind==='movie') return 'Films like it';
+  if(c.kind==='festival') return 'Festival or award · '+({nominated:'nominated films',won:'awarded films'}[c.level]||'films shown');
   if(c.kind==='person') return 'Person · cast or crew';
   const parts=[];
   const gs=(c.genres||[]).map(genreName).join(', '); if(gs) parts.push(gs);
@@ -2678,6 +3523,82 @@ function pickPerson(it){ const p=it.raw; const preset=STYLES['popular'];
   document.getElementById('p-q').value=''; document.getElementById('p-res').innerHTML='';
 }
 
+/* festival card: pick a festival, see how many films Wikidata knows, add */
+/* With their Wikidata ids, so these can be added even while Wikidata is down. */
+const F_QUICK=[['Sundance','Sundance Film Festival','Q189887'],['Cannes','Cannes Film Festival','Q42369'],
+  ['Berlin','Berlin International Film Festival','Q130871'],['Venice','Venice Film Festival','Q49024'],
+  ['Toronto','Toronto International Film Festival','Q390018'],['Locarno','Locarno Film Festival','Q502053'],
+  ['Oscars','Academy Awards','Q19020'],['BAFTA','British Academy Film Awards','Q732997'],
+  ['European Film Awards','European Film Awards','Q223740']];
+const F_WORD={shown:'shown', nominated:'nominated', won:'awarded'};
+let fPick=null, fLevel='shown', fTurn=0;    // fTurn: only the newest lookup may answer
+function fReset(){
+  fPick=null; fTurn++;
+  document.getElementById('f-picked').hidden=true;
+  document.getElementById('f-note').textContent='';
+  document.querySelectorAll('#f-quick .gchip').forEach(x=>x.classList.remove('on'));
+}
+document.getElementById('f-quick').innerHTML=F_QUICK.map((f,i)=>'<span class="gchip" data-f="'+i+'">'+f[0]+'</span>').join('');
+document.querySelectorAll('#f-quick .gchip').forEach(el=>el.onclick=()=>{
+  const f=F_QUICK[+el.dataset.f];
+  fReset(); el.classList.add('on');
+  document.getElementById('f-q').value=''; document.getElementById('f-res').innerHTML='';
+  fChoose({id:f[2], name:f[1], short:f[0]});
+});
+async function fSearch(q){
+  const note=document.getElementById('f-note'); note.textContent='Looking it up…';
+  let d=null; try{ d=await (await fetch('/api/search-festival?q='+encodeURIComponent(q))).json(); }catch(e){}
+  if(!d || d.error){ note.textContent='Can’t reach Wikidata right now. Please try again later.'; return null; }
+  note.textContent=''; return d;
+}
+async function doFestivalSearch(){
+  const q=document.getElementById('f-q').value.trim(); fReset();
+  if(!q){ document.getElementById('f-res').innerHTML=''; return; }
+  const turn=fTurn, d=await fSearch(q); if(turn!==fTurn || !d) return;
+  if(!(d.results||[]).length) document.getElementById('f-note').textContent='No festival or award found with that name.';
+  renderPicker('f-res',(d.results||[]).map(r=>({raw:r,label:r.name,meta:r.about.length>46?r.about.slice(0,45)+'…':r.about})),it=>{
+    document.getElementById('f-res').innerHTML=''; document.getElementById('f-q').value=it.raw.name; fChoose(it.raw); });
+}
+async function fChoose(f){
+  const turn=++fTurn, note=document.getElementById('f-note');
+  // The button is there right away: the lookup runs by itself in the
+  // background, so you can add the channel without waiting for the count.
+  fPick=Object.assign({counts:null}, f);
+  document.querySelectorAll('#f-level button').forEach(b=>{ b.disabled=false; });
+  document.getElementById('f-picked').hidden=false; fSetLevel(fLevel);
+  let first=true, misses=0;
+  while(turn===fTurn){
+    let d=null; try{ d=await (await fetch('/api/festival?id='+encodeURIComponent(f.id)+'&name='+encodeURIComponent(f.name)+(first?'&retry=1':''))).json(); }catch(e){}
+    if(turn!==fTurn) return;
+    first=false;
+    if(d && d.state==='ready'){
+      if(!d.counts.shown){ document.getElementById('f-picked').hidden=true; note.textContent='Wikidata doesn’t list any films for '+f.name+' yet.'; return; }
+      fPick.counts=d.counts;
+      document.querySelectorAll('#f-level button').forEach(b=>{ b.disabled=!d.counts[b.dataset.v]; });
+      fSetLevel(d.counts[fLevel] ? fLevel : 'shown'); return;
+    }
+    if((d && d.state==='error') || (!d && ++misses>3)){
+      note.innerHTML='Wikidata isn’t answering right now. You can add the channel anyway. Its films appear once Wikidata answers. <button class="mreset" id="f-again">Try again</button>';
+      document.getElementById('f-again').onclick=()=>fChoose(f); return;
+    }
+    if(d) note.textContent='Looking up the films of '+f.name+'… '+(d.found?d.found.toLocaleString()+' found so far.':'This can take a minute the first time. You can add the channel now.');
+    await new Promise(r=>setTimeout(r,1000));
+  }
+}
+function fSetLevel(v){
+  fLevel=v; setSeg('f-level',v,'v');
+  if(fPick && fPick.counts) document.getElementById('f-note').textContent=fPick.name+': '+fPick.counts[v].toLocaleString()+' films '+F_WORD[v]+'.';
+}
+document.querySelectorAll('#f-level button').forEach(b=>b.onclick=()=>fSetLevel(b.dataset.v));
+document.getElementById('f-add').onclick=()=>{
+  if(!fPick) return;
+  const short=(fPick.short||fPick.name);
+  commitChannel({kind:'festival', name:short+(fLevel==='shown'?'':fLevel==='won'?' winners':' nominees'), enabled:true,
+    festival_id:fPick.id, festival_name:fPick.name, level:fLevel, style:'custom', sort:'popularity.desc', vote_count_gte:0, vote_avg_gte:0});
+  document.getElementById('f-q').value=''; fReset();
+  document.getElementById('f-note').textContent='Added. Click Save & close to start using it.';
+};
+
 /* keyword card */
 function renderChosen(){
   const box=document.getElementById('k-chosen');
@@ -2717,7 +3638,7 @@ function openCard(kind){ const el=document.getElementById('card-'+kind); if(el) 
 function closeCards(){ document.querySelectorAll('#add-cards .acard').forEach(c=>c.classList.remove('open')); }
 function startEdit(i){
   const c=chDraft[i], k=dispKind(c);
-  if(k==='movie'||k==='person'){ inlineRename(i); return; }
+  if(k==='movie'||k==='person'||k==='festival'){ inlineRename(i); return; }
   editIndex=i; closeCards();
   if(k==='genre'){
     openCard('genre');
@@ -2757,8 +3678,9 @@ async function openSettings(){
   editIndex=null;
   document.getElementById('g-add').textContent='Add channel'; document.getElementById('k-add').textContent='Add channel';
   addSel=new Set(); addStyle='popular'; kChosen=[]; kMatch='any'; kStyle='popular';
-  ['g-name','k-name','m-q','p-q','k-q'].forEach(id=>{const el=document.getElementById(id); if(el) el.value='';});
-  ['m-res','p-res','k-res','g-note','k-note','k-chosen'].forEach(id=>{const el=document.getElementById(id); if(el) el.innerHTML='';});
+  fReset();
+  ['g-name','k-name','m-q','p-q','k-q','f-q'].forEach(id=>{const el=document.getElementById(id); if(el) el.value='';});
+  ['m-res','p-res','k-res','f-res','g-note','k-note','k-chosen'].forEach(id=>{const el=document.getElementById(id); if(el) el.innerHTML='';});
   setSeg('g-style','popular','s'); setSeg('k-style','popular','s'); setSeg('k-match','any','m');
   closeCards(); renderGenrePicker(); renderChannels();
   document.getElementById('overlay').classList.add('open'); settingsOpen=true;
@@ -2780,6 +3702,7 @@ document.getElementById('g-add').onclick = gAdd;
 document.getElementById('k-add').onclick = kAdd;
 debounceSearch(document.getElementById('m-q'), doMovieSearch);
 debounceSearch(document.getElementById('p-q'), doPersonSearch);
+debounceSearch(document.getElementById('f-q'), doFestivalSearch);
 debounceSearch(document.getElementById('k-q'), doKeywordSearch);
 document.querySelectorAll('#g-style button').forEach(b=>b.onclick=()=>{ addStyle=b.dataset.s; setSeg('g-style',addStyle,'s'); });
 document.querySelectorAll('#k-style button').forEach(b=>b.onclick=()=>{ kStyle=b.dataset.s; setSeg('k-style',kStyle,'s'); });
@@ -2787,7 +3710,8 @@ document.querySelectorAll('#k-match button').forEach(b=>b.onclick=()=>{ kMatch=b
 document.getElementById('undo').onclick = undo;
 
 document.addEventListener('keydown', e=>{
-  if(e.key==='Escape'){ if(settingsOpen) closeSettings(); if(editOpen) closeEdit(); if(modelOpen) closeModel(); if(exportOpen) closeExport(); if(friendsOpen) closeFriends(); if(providersOpen) closeProviders(); if(watchlistOpen) closeWatchlist(); }
+  if(e.key==='Escape'){ if(settingsOpen) closeSettings(); if(editOpen) closeEdit(); if(modelOpen) closeModel(); if(exportOpen) closeExport(); if(providersOpen) closeProviders(); if(watchlistOpen) wlEscape();
+    ['about-overlay','pair-overlay'].forEach(id=>document.getElementById(id).classList.remove('open')); }
 });
 
 /* ---- Model panel (data -> weights -> train -> results) ---- */
@@ -2806,7 +3730,7 @@ function renderWeightSliders(){
 function checkLikeGuard(){
   const warn=document.getElementById('w-warn'), t=document.getElementById('do-train');
   if(parseFloat(document.getElementById('w-like').value) <= 0){
-    warn.textContent='Liked can’t be 0 — the model needs something to aim toward.'; t.disabled=true;
+    warn.textContent='Liked can’t be ×0. Tastebuds needs to know what you enjoy.'; t.disabled=true;
   } else { warn.textContent=''; t.disabled=false; }
 }
 function renderModelData(s){
@@ -2853,42 +3777,37 @@ try{ const c=localStorage.getItem('modelPref');
 })();
 async function runTrain(url){
   const out = document.getElementById('train-out');
-  out.innerHTML = '<div class="ml-msg">Saving your weights and training… the first run can fetch some TMDb metadata.</div>';
+  out.innerHTML = '<div class="ml-msg">Learning from your ratings… This usually takes a few seconds. It takes longer when Tastebuds needs to look up new films first.</div>';
   try{ await fetch('/api/weights',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({weights:modelWeights})}); }catch(e){}
   let d; try { d = await (await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({model:modelPref})})).json(); }
-  catch(e){ out.innerHTML = '<div class="ml-msg">Request failed.</div>'; return; }
+  catch(e){ out.innerHTML = '<div class="ml-msg">That didn’t work. Please try again.</div>'; return; }
   if(!d.ok){ out.innerHTML = '<div class="ml-msg">'+esc(d.error||'Failed.')+'</div>'; return; }
   const r = d.data; let h='';
-  let kind = r.model_kind==='fm' ? 'model (factorization machine)' : (r.mode==='model' ? 'model (linear)' : r.mode);
-  if(r.model_pref && r.model_pref!=='auto'){
-    kind += ' — your choice';
-    if(r.model_kind_auto && r.model_kind_auto!==r.model_kind) kind += ' (auto would pick '+(r.model_kind_auto==='fm'?'FM':'linear')+')';
-  }
-  h += '<div class="stat">Mode: <b>'+esc(kind)+'</b>'+tip(MODE_TIP)+' &middot; '+r.n_pos+' toward / '+r.n_neg+' away</div>';
-  if(r.cv_linear && r.cv_fm){
-    const auto = r.model_kind_auto || r.model_kind;
-    h += '<div class="stat" style="font-size:12px;color:var(--muted)">Gate: linear '+r.cv_linear.auc.toFixed(3)+
-         ' vs FM '+r.cv_fm.auc.toFixed(3)+' — '+(auto==='fm'?'FM wins the gate':'linear holds the gate (FM must win by 0.015)')+
-         ((r.model_pref && r.model_pref!=='auto')?' · overridden by you':'')+'</div>';
-  }
+  const NAMES={fm:'FM', linear:'Linear'}, method = r.mode==='model' ? (NAMES[r.model_kind]||'Linear') : 'Similarity';
+  const mine = r.model_pref && r.model_pref!=='auto';
+  h += '<div class="stat">Using <b>'+method+'</b>, '+(mine ? 'your choice' : 'chosen automatically')+tip(MODE_TIP)+'</div>'+
+       '<div class="stat">Learned from <b>'+r.n_pos+'</b> films you liked and <b>'+r.n_neg+'</b> you didn’t.</div>';
   if(r.cv){
     const auc=r.cv.auc; let delta='';
-    if(lastAuc!=null){ const dl=auc-lastAuc; const up=dl>=0;
-      delta=' <span style="font-size:12px;color:'+(up?'var(--teal)':'var(--coral)')+'">'+(up?'▲ +':'▼ −')+Math.abs(dl).toFixed(3)+' vs last ('+lastAuc.toFixed(3)+')</span>'; }
-    h += '<div class="stat">'+r.cv.k+'-fold CV — ROC-AUC <b>'+auc.toFixed(3)+'</b>'+delta+tip(AUC_TIP)+' &middot; AP <b>'+r.cv.ap.toFixed(3)+'</b>'+tip(AP_TIP)+'</div>';
+    if(lastAuc!=null){ const dl=(auc-lastAuc)*100; const up=dl>=0;
+      delta=' <span style="font-size:12px;color:'+(up?'var(--teal)':'var(--coral)')+'">'+(up?'▲ ':'▼ ')+Math.abs(dl).toFixed(1)+' points since last time</span>'; }
+    h += '<div class="stat">Tells a film you liked from one you didn’t <b>'+Math.round(auc*100)+'%</b> of the time'+tip(AUC_TIP)+delta+'</div>';
+    h += '<div class="stat" style="font-size:12px;color:var(--muted)">The technical numbers'+tip(AP_TIP)+' &nbsp;ROC-AUC '+auc.toFixed(3)+', average precision '+r.cv.ap.toFixed(3)+
+         ', '+r.cv.k+'-fold cross-validation.'+
+         ((r.cv_linear && r.cv_fm) ? '<br>Linear '+r.cv_linear.auc.toFixed(3)+', FM '+r.cv_fm.auc.toFixed(3)+'. Auto uses FM only if it leads by 0.015 or more.' : '')+'</div>';
     lastAuc=auc;
   }
   if(r.message){ h += '<div class="ml-msg">'+esc(r.message)+'</div>'; }
   if(r.drivers && r.drivers.length){
     const mx = Math.max.apply(null, r.drivers.map(x=>Math.abs(x[1]))) || 1;
-    h += '<div class="stat" style="margin-top:12px">Taste drivers'+tip(DRV_TIP)+' <span class="rs">(green = toward, coral = away)</span></div>';
+    h += '<div class="stat" style="margin-top:12px">What shapes your recommendations'+tip(DRV_TIP)+'</div>';
     r.drivers.forEach(x=>{ const w = Math.round(Math.abs(x[1])/mx*150);
       h += '<div class="drv"><div class="nm">'+esc(x[0])+'</div><div class="bar'+(x[1]<0?' neg':'')+'" style="width:'+w+'px"></div></div>'; });
   }
   h += '<div style="display:flex;align-items:center;gap:4px;margin-top:16px">'+
-       '<button class="pbtn cancel" id="rebuild-cache">Rebuild metadata cache</button>'+
-       tip('Rarely needed. Deletes the cached TMDb data and re-fetches everything on the next train — can be slow for a big library. Use only if some movie details look wrong.')+'</div>';
+       '<button class="pbtn cancel" id="rebuild-cache">Refresh film details</button>'+
+       tip('Downloads the details of your films, such as cast and genres, from TMDb again. You only need this if something looks wrong. It can take a few minutes with a large library.')+'</div>';
   out.innerHTML = h;
   document.getElementById('rebuild-cache').onclick = ()=> runTrain('/api/rebuild-cache');
 }
@@ -2899,7 +3818,7 @@ function exploreVal(){ const b=document.querySelector('#explore-seg button.on');
 async function fetchRecBatch(){
   const d = await (await fetch('/api/recommend',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({n:18, explore:exploreVal(), profile:recProfile, model:modelPref})})).json();
   if(!d.ok) throw new Error(d.error||'Failed.');
-  recMeta = {mode:d.data.mode + (d.data.model_kind==='fm' ? ' (FM)' : ''), source:d.data.candidate_source, message:d.data.message};
+  recMeta = {mode:d.data.mode, source:d.data.candidate_source, message:d.data.message};
   return d.data.recommendations || [];
 }
 function renderRecMovie(m){
@@ -2949,13 +3868,16 @@ async function advanceRec(){
         '<div>Finding films matched to your taste…</div>'+
         '<div style="font-size:11.5px;margin-top:5px;opacity:.7">the first run is a little slower</div></div>';
       recBatch = await fetchRecBatch(); recDirty = false; recIdx = -1;
-      document.getElementById('rec-meta').textContent =
-        (recMeta.mode||'') + ' · from ' + (recMeta.source||'') + (recMeta.message ? (' · '+recMeta.message) : '');
+      const meta = document.getElementById('rec-meta');
+      meta.textContent = recProfile!=='you' ? 'Films '+recProfile+' liked that you haven’t rated yet' : recMeta.message ||
+        ((recMeta.mode==='model' ? 'Based on your ratings' : 'Similar to films you liked') + ' · ' +
+         ({discover:'new films from your channels', shortlist:'from your Not seen list'}[recMeta.source] || ('from '+recMeta.source)));
+      meta.title = meta.textContent;      // the line is cut off when the window is narrow
     }
   } catch(e){ b.innerHTML = '<div class="loading">'+esc(e.message||'Could not load.')+'</div>'; return; }
   recIdx++;
   if(!recBatch.length || recIdx >= recBatch.length){
-    b.innerHTML = '<div class="loading">No recommendations right now — adjust your channels or rate a few more.</div>';
+    b.innerHTML = '<div class="loading">No recommendations right now. Try adding a channel, or rate a few more films.</div>';
     recCurrent = null; return;
   }
   recCurrent = recBatch[recIdx];
@@ -2970,10 +3892,12 @@ async function recAct(url, body, type){
   if(recBusy || !recCurrent) return; recBusy = true;
   const m = recCurrent, idx = recIdx;   // capture before we advance
   try {
-    const res = await (await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();
+    const r = await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    if(!r.ok) throw new Error();
+    const res = await r.json();
     if(res.stats) setTally(res.stats);
-    if(type){ recPushUndo({type:type, movie:m, idx:idx}); }
-  } catch(e){}
+    if(type){ recPushUndo({type:type, movie:m, idx:idx, undo:res.undo}); }
+  } catch(e){ recBusy = false; say('rec-msg','That didn’t save. Please try again.'); return; }   // keep the film
   await advanceRec(); recBusy = false;
 }
 function recRate(v){ recAct('/api/rate', {rating:v, movie:recCurrent, stack:false}, 'rate'); }
@@ -2985,15 +3909,20 @@ function recNotInterested(){ recAct('/api/not-interested', {movie:recCurrent}, '
 let recUndoStack = [];   // [{type:'next'|'rate'|'watch'|'not-interested', movie, idx}]
 function recPushUndo(u){ recUndoStack.push(u); if(recUndoStack.length > 30) recUndoStack.shift(); }
 async function recUndoAction(){
-  if(recBusy || !recUndoStack.length) return; recBusy = true;
-  const u = recUndoStack.pop();
+  if(recBusy) return;
+  if(!recUndoStack.length){ say('rec-msg','Nothing to undo.'); return; }
+  recBusy = true;
+  const u = recUndoStack[recUndoStack.length-1];
   if(u.type !== 'next'){                       // data actions get reversed on disk...
     try {
-      const res = await (await fetch('/api/rec-undo',{method:'POST',headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({type:u.type, movie:u.movie})})).json();
+      const r = await fetch('/api/rec-undo',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({type:u.type, movie:u.movie, undo:u.undo})});
+      if(!r.ok) throw new Error();
+      const res = await r.json();
       if(res.stats) setTally(res.stats);
-    } catch(e){}
+    } catch(e){ recBusy = false; say('rec-msg','That didn’t work. Please try again.'); return; }
   }
+  recUndoStack.pop();
   if(recBatch[u.idx] && recBatch[u.idx].id === u.movie.id) recIdx = u.idx;   // ...then we step back to the film
   recCurrent = u.movie; renderRecMovie(u.movie);
   recBusy = false;
@@ -3024,7 +3953,7 @@ function openEdit(){
 function closeEdit(){ document.getElementById('edit-overlay').classList.remove('open'); editOpen = false; }
 function findLine(m){
   const g = m.genres ? (esc(m.genres) + ' &middot; ') : '';
-  return g + (m.in_library ? 'Already in your library' : 'not in your library');
+  return g + (m.in_library ? 'In your lists' : 'Not in your lists yet');
 }
 async function doEditSearch(){
   const q = document.getElementById('edit-q').value.trim();
@@ -3037,13 +3966,12 @@ async function doEditSearch(){
   if(!list.length){ box.innerHTML = '<div class="note">No matches found.</div>'; return; }
   box.innerHTML = list.map(m=>{
     const isNew = !m.in_library;
-    const opts = (isNew ? '<option value="" disabled selected>Set status…</option>' : '') +
+    const opts = (isNew ? '<option value="" disabled selected>Add to…</option>' : '') +
       STAT.map(s=>'<option value="'+s[0]+'"'+((!isNew && s[0]===m.status)?' selected':'')+'>'+s[1]+'</option>').join('');
     return '<div class="er" data-id="'+m.id+'"><div class="ei">'+
-             '<div class="et">'+esc(m.title)+' <span class="es">('+esc(String(m.year||''))+')</span></div>'+
+             '<div class="et"><a class="wl-t" style="font-size:14px" href="'+escAttr(tmdbUrl(m))+'" target="_blank" rel="noopener" title="Open on TMDb">'+esc(m.title)+(m.year?' <span class="es">('+esc(String(m.year))+')</span>':'')+'</a></div>'+
              '<div class="estat">'+findLine(m)+'</div>'+
            '</div>'+
-           (m.link ? '<a class="er-link" href="'+escAttr(m.link)+'" target="_blank" rel="noopener">TMDb</a>' : '')+
            '<select>'+opts+'</select></div>';
   }).join('');
   list.forEach(m=>{
@@ -3064,21 +3992,28 @@ document.getElementById('close-edit').onclick = closeEdit;
 document.getElementById('edit-overlay').onclick = e=>{ if(e.target.id==='edit-overlay') closeEdit(); };
 document.getElementById('edit-q').oninput = ()=>{ clearTimeout(editTimer); editTimer = setTimeout(doEditSearch, 250); };
 
-/* ---- Export your library (rater) ---- */
-function openExport(){ document.getElementById('export-overlay').classList.add('open'); exportOpen = true; }
+/* ---- Share with friends: save your file, add theirs ---- */
+let onComputer=false;                          // false on a paired phone, which downloads in its browser
+function openExport(){ document.getElementById('export-note').textContent=''; document.getElementById('friend-import-note').textContent='';
+  document.getElementById('export-overlay').classList.add('open'); exportOpen = true; refreshFriends(); }
 function closeExport(){ document.getElementById('export-overlay').classList.remove('open'); exportOpen = false; }
 async function doExport(){
   const note = document.getElementById('export-note');
-  let payload; try { payload = (await (await fetch('/api/share')).json()).share; } catch(e){ note.textContent = ' Export failed.'; return; }
-  if(!payload){ note.textContent = ' Export failed.'; return; }
+  if(onComputer){                              // save it beside the data and show it in Finder / Explorer
+    let d=null; try{ d=await (await fetch('/api/share/save',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({name:document.getElementById('share-name').value})})).json(); }catch(e){}
+    note.textContent = (d&&d.ok) ? 'Saved as '+d.file+' in your Tastebuds folder. Send it to your friend by email or chat.' : 'That didn’t work. Please try again.';
+    return;
+  }
+  let payload; try { payload = (await (await fetch('/api/share')).json()).share; } catch(e){ note.textContent = 'That didn’t work. Please try again.'; return; }
+  if(!payload){ note.textContent = 'That didn’t work. Please try again.'; return; }
   const name = document.getElementById('share-name').value.trim();
   payload.name = name; payload.exported = new Date().toISOString().slice(0,10);
   const blob = new Blob([JSON.stringify(payload)], {type:'application/json'});
   const url = URL.createObjectURL(blob); const a = document.createElement('a');
   a.href = url; a.download = (name ? name.replace(/[^a-z0-9]+/gi,'-').toLowerCase()+'-' : '') + 'tastebuds.json';
   document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
-  note.textContent = ' Exported '+(payload.likes||[]).length+' liked, '+(payload.dislikes||[]).length+' disliked, '+
-    (payload.watchlist||[]).length+' watchlist'+(payload.model?', and your taste model.':'.');
+  note.textContent = 'Saved '+a.download+' to your downloads. Send it to your friend.';
 }
 document.getElementById('open-export').onclick = openExport;
 document.getElementById('close-export').onclick = closeExport;
@@ -3087,11 +4022,9 @@ document.getElementById('do-export').onclick = doExport;
 
 /* ---- Friends (import / manage; one database per friend) ---- */
 let friends = [];   // [{name, count}]
-function openFriends(){ document.getElementById('friends-overlay').classList.add('open'); friendsOpen = true; refreshFriends(); }
-function closeFriends(){ document.getElementById('friends-overlay').classList.remove('open'); friendsOpen = false; }
 function renderFriendsList(){
   const box = document.getElementById('friends-list'); if(!box) return;
-  if(!friends.length){ box.innerHTML = '<div class="note">No friends imported yet.</div>'; return; }
+  if(!friends.length){ box.innerHTML = ''; return; }
   box.innerHTML = friends.map((f,i)=>
     '<div class="friend-row" data-i="'+i+'"><div class="fn">'+esc(f.name)+'</div>'+
       '<div class="fc">'+f.count+' liked'+(f.watch?' · '+f.watch+' watchlist':'')+(f.model?' · model':'')+'</div>'+
@@ -3113,6 +4046,7 @@ function populateProfileSelect(){
   sel.innerHTML = '';
   const you = document.createElement('option'); you.value='you'; you.textContent='Your taste'; sel.appendChild(you);
   friends.forEach(f=>{ const o=document.createElement('option'); o.value=f.name; o.textContent=f.name; sel.appendChild(o); });
+  const add = document.createElement('option'); add.value='\u0000add'; add.textContent='Add a friend…'; sel.appendChild(add);
   if(recProfile!=='you' && !friends.some(f=>f.name===recProfile)){
     recProfile='you'; recDirty=true; try{ localStorage.setItem('recProfile','you'); }catch(e){}
   }
@@ -3125,16 +4059,17 @@ async function refreshFriends(){
 }
 function doImport(ev){
   const file = ev.target.files && ev.target.files[0]; if(!file) return;
-  const note = document.getElementById('friend-import-note'); note.textContent = 'Importing…';
+  const note = document.getElementById(nightOn&&!exportOpen ? 'night-note' : 'friend-import-note'); note.textContent = 'Adding…';
   const reader = new FileReader();
   reader.onload = async ()=>{
-    let data; try { data = JSON.parse(reader.result); } catch(e){ note.textContent = 'That file is not valid JSON.'; return; }
+    let data; try { data = JSON.parse(reader.result); } catch(e){ note.textContent = 'That isn’t a Tastebuds taste file.'; return; }
     try {
       const res = await (await fetch('/api/import-friend',{method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify(data)})).json();
+      if(!res.ok) throw new Error();
       friends = res.friends || []; renderFriendsList(); populateProfileSelect(); renderNightParty();
-      note.textContent = 'Imported '+(res.name||'a friend')+' ('+(res.count||0)+' liked films). Pick them in the “from” menu.';
-    } catch(e){ note.textContent = 'Import failed.'; }
+      note.textContent = 'Added '+(res.name||'a friend')+', with '+(res.count||0)+' liked films.'+(nightOn&&!exportOpen?'':' To get ideas from them, choose their name in Recommendations.');
+    } catch(e){ note.textContent = 'That isn’t a Tastebuds taste file.'; }
   };
   reader.readAsText(file); ev.target.value = '';
 }
@@ -3146,11 +4081,9 @@ async function removeFriend(name){
   } catch(e){}
   renderFriendsList(); populateProfileSelect(); renderNightParty();
 }
-document.getElementById('open-friends').onclick = openFriends;
-document.getElementById('close-friends').onclick = closeFriends;
-document.getElementById('friends-overlay').onclick = e=>{ if(e.target.id==='friends-overlay') closeFriends(); };
 document.getElementById('friend-file').onchange = doImport;
 document.getElementById('profile-select').onchange = (e)=>{
+  if(e.target.value==='\u0000add'){ e.target.value=recProfile; openExport(); return; }   // not a taste: opens the panel
   recProfile = e.target.value || 'you'; recDirty = true;
   try { localStorage.setItem('recProfile', recProfile); } catch(e){}
   updateModelVisibility();
@@ -3161,7 +4094,7 @@ document.getElementById('profile-select').onchange = (e)=>{
 let provSel = new Set(), provRegion = '';
 function setProvNote(){
   const note = document.getElementById('prov-note');
-  note.textContent = provSel.size ? (provSel.size+' selected — only these will be shown.') : 'Tap the services you subscribe to.';
+  note.textContent = provSel.size ? (provSel.size+' selected.') : 'Choose the services you have.';
 }
 function openProviders(){ document.getElementById('providers-overlay').classList.add('open'); providersOpen = true; loadProviders(); }
 function closeProviders(){ document.getElementById('providers-overlay').classList.remove('open'); providersOpen = false; }
@@ -3194,7 +4127,13 @@ async function loadProviders(region){
 async function saveProviders(region, providers){
   await fetch('/api/providers',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({region:region, providers:providers})});
-  recDirty = true;
+  recDirty = true; showWhere({region:region, providers:providers});
+  if(nightOn) projIdle();                    // tonight's options change with it
+}
+function showWhere(p){                       // blue = the filter is on
+  const b=document.getElementById('open-providers'), n=((p&&p.region&&p.providers)||[]).length;
+  b.classList.toggle('on', !!n);
+  b.title = n ? 'On: only films on your '+(n===1?'streaming service':n+' streaming services')+' ('+p.region+')' : 'Show only films you can stream';
 }
 document.getElementById('open-providers').onclick = openProviders;
 document.getElementById('close-providers').onclick = closeProviders;
@@ -3230,74 +4169,169 @@ setTimeout(sizeFlip, 60);
 
 /* ---- Watchlist bottom sheet ---- */
 let watchlistOpen=false, wlPosterObserver=null;
+document.getElementById('open-lists').onclick=()=>openListSheet();
 const WL_FILM='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2.4"/><path d="M3 9.5h18M8.5 4v16"/></svg>';
-const WL_LINK='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5"/></svg>';
 
-let wlKind='watch';   // 'watch' | '3' (liked) | '1' (disliked)
-const WL_META={watch:{title:'Watchlist', url:'/api/watchlist',
-                      empty:'Nothing saved yet.<br>Tap <b>Add to Watchlist</b> on a film to keep it here.'},
-               '3':{title:'Liked', url:'/api/rated?status=3',
-                      empty:'No liked films yet.<br>Rate a few — the ones you <b>like</b> collect here.'},
-               '1':{title:'Disliked', url:'/api/rated?status=1',
-                      empty:'No disliked films yet.<br>Rate the misses too — dislikes sharpen your recommendations.'}};
-async function openListSheet(kind){
-  wlKind = WL_META[kind] ? kind : 'watch';
-  const overlay=document.getElementById('wl-overlay'), sheet=document.getElementById('wl-sheet'), list=document.getElementById('wl-list');
-  document.getElementById('wl-title').textContent = WL_META[wlKind].title;
-  list.innerHTML='<div class="wl-empty">Loading…</div>';
-  overlay.classList.add('open'); watchlistOpen=true;
-  requestAnimationFrame(()=>requestAnimationFrame(()=>sheet.classList.add('up')));
-  let items=[]; try{ items=(await (await fetch(WL_META[wlKind].url)).json()).items||[]; }catch(e){}
-  renderWatchlist(items);
+/* One window, six lists. `moves` = where a film can go from here. */
+let wlKind='watch';   // 'watch' | '3' (liked) | '2' (indifferent) | '1' (disliked) | '0' (not seen) | 'ni' (not interested)
+const WL_META={
+  watch:{url:'/api/watchlist', ask:'Watched it?', moves:['3','2','1'], remove:['watchlist','Remove from Watchlist','Removed from Watchlist'],
+         desc:'you saved for later',
+         empty:'Nothing saved yet.<br>Click <b>Add to Watchlist</b> on a film to keep it here.'},
+  '3':{url:'/api/rated?status=3', ask:'Change to', moves:['2','1'],
+       desc:'you’ve seen and enjoyed',
+       empty:'No liked films yet.<br>Films you mark as <b>Liked</b> appear here.'},
+  '2':{url:'/api/rated?status=2', ask:'Change to', moves:['3','1'],
+       desc:'you’ve seen that didn’t stay with you',
+       empty:'Nothing here yet.<br>Films you mark as <b>Indifferent</b> appear here.'},
+  '1':{url:'/api/rated?status=1', ask:'Change to', moves:['3','2'],
+       desc:'you’ve seen and didn’t enjoy',
+       empty:'No disliked films yet.<br>Rate these too. They help Tastebuds learn what to avoid.'},
+  '0':{url:'/api/rated?status=0', ask:'Watched it?', moves:['3','2','1','watchlist'],
+       desc:'you haven’t watched',
+       empty:'Nothing here yet.<br>Films you mark as <b>Not seen</b> appear here.'},
+  ni:{url:'/api/not-interested', ask:'Changed your mind?', moves:['3','2','1','watchlist'],
+       remove:['not-interested','Remove, so it can be suggested again','Removed. It can be suggested again.'],
+       desc:'you asked not to see again',
+       empty:'Nothing here yet.<br>Films you mark as <b>Not interested</b> in Recommendations appear here.'}};
+const WL_MOVE={'3':['like','Liked'], '2':['meh','Indifferent'], '1':['dis','Disliked'], watchlist:['watch','Add to Watchlist']};
+const WL_CHUNK=40;                 // rows added at a time, so long lists open instantly
+let wlItems=[], wlMatches=[], wlDrawn=0;
+const wlList=document.getElementById('wl-list'), wlQ=document.getElementById('wl-q');
+function wlPlain(t){ return String(t||'').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,''); }   // "Amelie" finds "Amélie"
+/* Films you've acted on stay greyed out in their list for as long as the window
+   is open, also when you look at another list in between. Only the latest move
+   of a film can be undone here, so it is kept in one list at most. */
+let wlGrey={};                     // list -> {films: id -> film, order: the ids as they were shown}
+function wlKeep(kind, m, shown){
+  Object.values(wlGrey).forEach(g=>g.films.delete(m.id));
+  const g=wlGrey[kind]=wlGrey[kind]||{films:new Map()};
+  g.films.set(m.id, m); g.order=shown.map(x=>x.id);
 }
-function openWatchlist(){ return openListSheet('watch'); }
-function closeWatchlist(){
-  const overlay=document.getElementById('wl-overlay'), sheet=document.getElementById('wl-sheet');
-  sheet.classList.remove('up'); watchlistOpen=false;
-  setTimeout(()=>overlay.classList.remove('open'), 420);
-}
-function wlCount(n){ document.getElementById('wl-cnt').textContent = n+(n===1?' film':' films'); }
-function renderWatchlist(items){
-  const list=document.getElementById('wl-list');
-  wlCount(items.length);
-  if(!items.length){ list.innerHTML='<div class="wl-empty">'+WL_META[wlKind].empty+'</div>'; return; }
-  const isWatch = wlKind==='watch';
-  const verdicts = isWatch
-    ? '<span class="lbl">Mark watched</span>'+
-      '<button class="wl-vb like" data-r="3">Liked</button>'+
-      '<button class="wl-vb meh" data-r="2">Indifferent</button>'+
-      '<button class="wl-vb dis" data-r="1">Disliked</button>'
-    : '<span class="lbl">Re-rate</span>'+
-      (wlKind!=='3'?'<button class="wl-vb like" data-r="3">Liked</button>':'')+
-      '<button class="wl-vb meh" data-r="2">Indifferent</button>'+
-      (wlKind!=='1'?'<button class="wl-vb dis" data-r="1">Disliked</button>':'');
-  list.innerHTML=items.map(m=>{
-    const genres=(m.genres||'').split(',').map(g=>g.trim()).filter(Boolean).map(esc).join(' · ');
-    const dir=m.director?esc(m.director):'';
-    const meta=[genres,dir].filter(Boolean).join(' · ');
-    const thumb=m.poster ? '<img class="wl-thumb" src="'+escAttr(m.poster)+'" alt="">'
-                         : '<div class="wl-thumb" data-pid="'+m.id+'">'+WL_FILM+'</div>';
-    return '<div class="wl-item" data-id="'+m.id+'">'+thumb+
-      '<div class="wl-info">'+
-        '<div class="wl-row1"><div class="wl-t">'+esc(m.title)+' <span class="yr">('+esc(String(m.year||''))+')</span></div>'+
-          '<div class="wl-ic">'+(isWatch?'<button class="wl-rm" aria-label="Remove from watchlist">'+TRASH_SVG+'</button>':'')+
-            '<a href="'+escAttr(m.link)+'" target="_blank" rel="noopener" aria-label="Open on TMDb">'+WL_LINK+'</a></div></div>'+
-        (meta?('<div class="wl-g">'+meta+'</div>'):'<div class="wl-g"></div>')+
-        '<div class="wl-watch">'+verdicts+'</div>'+
-      '</div></div>';
-  }).join('');
-  list.querySelectorAll('.wl-item').forEach(it=>{
-    const id=+it.dataset.id, m=items.find(x=>x.id===id);
-    it.querySelectorAll('.wl-vb').forEach(b=>b.onclick=()=>wlAct(it,'/api/setstatus',
-      {movie:{id:m.id,title:m.title,year:m.year,genres:m.genres,link:m.link}, status:b.dataset.r}));
-    const rm=it.querySelector('.wl-rm'); if(rm) rm.onclick=()=>wlAct(it,'/api/wl-remove',{id:m.id});
+function wlPutBack(kind, items){   // each greyed-out film goes back below the film it was under
+  const g=wlGrey[kind]; if(!g) return items;
+  g.films.forEach((m,id)=>{
+    if(items.some(x=>x.id===id)){ g.films.delete(id); return; }      // it's in this list again
+    let i=g.order.indexOf(id)-1, at=-1;
+    while(i>=0 && (at=items.findIndex(x=>x.id===g.order[i]))<0) i--;
+    items.splice(at+1, 0, m);
   });
+  return items;
+}
+async function wlLoad(kind){       // -> true once this list's rows are in place
+  const K=WL_META[kind];
+  let items=null; try{ items=(await (await fetch(K.url)).json()).items||[]; }catch(e){}
+  if(wlKind!==kind) return false;  // another list was opened meanwhile
+  if(!items){ wlItems=wlMatches=[]; wlList.innerHTML='<div class="wl-empty">Couldn’t load this list. Close it and try again.</div>'; return true; }
+  wlItems=wlPutBack(kind, items);
+  wlItems.forEach(m=>{ m._find=wlPlain([m.title,m.year,m.genres,m.director].join(' ')); });
+  wlDraw(); return true;
+}
+function wlHead(kind){
+  document.querySelectorAll('#wl-seg button').forEach(b=>{ const on=b.dataset.k===kind; b.classList.toggle('on',on); b.setAttribute('aria-pressed',on);
+    if(on){ const t=b.closest('.wl-tabs'); t.scrollLeft=b.offsetLeft-(t.clientWidth-b.offsetWidth)/2; } });   // keep it in view on a phone
+  try{ localStorage.setItem('lastList', kind); }catch(e){}
+}
+async function openListSheet(kind){
+  if(!kind) try{ kind=localStorage.getItem('lastList'); }catch(e){}      // the one you looked at last
+  wlKind = WL_META[kind] ? kind : 'watch'; wlQ.value=''; document.getElementById('wl-desc').textContent='';
+  wlGrey={}; wlHead(wlKind); wlList.innerHTML='';
+  // Fill the sheet first, then slide it up: nothing jumps on the way. If the
+  // rows take longer than a moment, open anyway and let them arrive.
+  const slow=new Promise(r=>setTimeout(()=>r(false),160));
+  if(!await Promise.race([wlLoad(wlKind), slow]) && !wlList.innerHTML) wlList.innerHTML='<div class="wl-empty">Loading…</div>';
+  watchlistOpen=true;
+  requestAnimationFrame(()=>document.getElementById('wl-overlay').classList.add('open'));
+}
+document.querySelectorAll('#wl-seg button').forEach(b=>b.onclick=async ()=>{
+  if(b.dataset.k===wlKind) return;
+  wlKind=b.dataset.k; wlHead(wlKind);        // the search stays, so you can look for a film list by list
+  wlList.classList.add('swap');
+  await Promise.all([new Promise(r=>setTimeout(r,160)), wlLoad(wlKind)]);
+  wlList.classList.remove('swap');
+});
+function closeWatchlist(){
+  watchlistOpen=false; wlQ.blur();
+  document.getElementById('wl-overlay').classList.remove('open');
+}
+function wlEscape(){ if(wlQ.value){ wlQ.value=''; wlDraw(); } else closeWatchlist(); }   // Esc clears the search first
+function wlRecount(){
+  const left=wlItems.filter(m=>!m._done).length, found=wlMatches.filter(m=>!m._done).length;
+  document.getElementById('wl-desc').textContent = !wlItems.length ? '' :
+    (wlQ.value.trim() ? found.toLocaleString()+' of ' : '')+left.toLocaleString()+(left===1?' film ':' films ')+WL_META[wlKind].desc+'. Click a title to open it on TMDb.';
+}
+function wlDraw(){                 // draw the list from the top, for whatever is in the search field
+  const words=wlPlain(wlQ.value).split(/\s+/).filter(Boolean);
+  wlMatches = words.length ? wlItems.filter(m=>words.every(w=>m._find.includes(w))) : wlItems;
+  if(wlPosterObserver) wlPosterObserver.disconnect();
+  wlList.innerHTML=''; wlList.scrollTop=0; wlDrawn=0; wlRecount();
+  if(!wlItems.length){ wlList.innerHTML='<div class="wl-empty">'+WL_META[wlKind].empty+'</div>'; return; }
+  if(!wlMatches.length){ wlList.innerHTML='<div class="wl-empty">No film here matches “'+esc(wlQ.value.trim())+'”.</div>'; return; }
+  wlMore();
+}
+function wlMore(){
+  if(wlDrawn>=wlMatches.length) return;
+  wlList.insertAdjacentHTML('beforeend', wlMatches.slice(wlDrawn,wlDrawn+WL_CHUNK).map(wlRow).join(''));
+  wlDrawn=Math.min(wlDrawn+WL_CHUNK, wlMatches.length);
+  wlList.querySelectorAll('img.wl-thumb:not(.in)').forEach(wlFadeIn);
   lazyPosters();
 }
-async function wlAct(it, url, body){
-  try{ const d=await (await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json(); if(d.stats) setTally(d.stats); }catch(e){}
-  it.style.transition='opacity .2s'; it.style.opacity='0';
-  setTimeout(()=>{ it.remove(); const n=document.querySelectorAll('#wl-list .wl-item').length; if(!n) renderWatchlist([]); else wlCount(n); }, 200);
+function wlFadeIn(img){ if(img.complete && img.naturalWidth) img.classList.add('in'); else img.onload=()=>img.classList.add('in'); }
+function wlRow(m){
+  const K=WL_META[wlKind];
+  const genres=(m.genres||'').split(',').map(g=>g.trim()).filter(g=>g&&g!=='-').map(esc).join(' · ');
+  const meta=[genres, m.director?esc(m.director):''].filter(Boolean).join(' · ');
+  const thumb=m.poster ? '<img class="wl-thumb" loading="lazy" src="'+escAttr(thumbUrl(m.poster))+'" alt="">'
+                       : '<div class="wl-thumb" data-pid="'+m.id+'">'+WL_FILM+'</div>';
+  return '<div class="wl-item'+(m._done?' done':'')+'" data-id="'+m.id+'">'+thumb+
+    '<div class="wl-info">'+
+      '<div class="wl-row1"><a class="wl-t" href="'+escAttr(tmdbUrl(m))+'" target="_blank" rel="noopener" title="Open on TMDb">'+
+          esc(m.title)+(m.year?' <span class="yr">('+esc(String(m.year))+')</span>':'')+'</a>'+
+        (K.remove?'<div class="wl-ic"><button class="wl-rm" aria-label="'+K.remove[1]+'" title="'+K.remove[1]+'">'+TRASH_SVG+'</button></div>':'')+'</div>'+
+      '<div class="wl-g">'+meta+'</div>'+
+      '<div class="wl-watch"><span class="lbl">'+K.ask+'</span>'+K.moves.map(t=>
+        '<button class="wl-vb '+WL_MOVE[t][0]+'" data-to="'+t+'">'+WL_MOVE[t][1]+'</button>').join('')+'<span class="wl-msg" role="status"></span></div>'+
+      '<div class="wl-done"><span class="wl-what" role="status">'+esc(m._done||'')+'</span><button class="wl-undo">Undo</button></div>'+
+    '</div></div>';
+}
+wlList.addEventListener('scroll', ()=>{ if(wlList.scrollTop+wlList.clientHeight > wlList.scrollHeight-900) wlMore(); }, {passive:true});
+wlQ.addEventListener('input', wlDraw);
+wlList.addEventListener('click', e=>{
+  const b=e.target.closest('button'), it=e.target.closest('.wl-item'); if(!b||!it) return;
+  const m=wlItems.find(x=>x.id===+it.dataset.id); if(!m) return;
+  const rm=WL_META[wlKind].remove;
+  if(b.classList.contains('wl-vb')) wlAct(it, m, '/api/setstatus',
+    {movie:{id:m.id,title:m.title,year:m.year,genres:m.genres,link:m.link}, status:b.dataset.to}, 'Moved to '+STAT_LABEL[b.dataset.to]);
+  else if(b.classList.contains('wl-rm')) wlAct(it, m, '/api/wl-remove', {id:m.id, list:rm[0]}, rm[2]);
+  else if(b.classList.contains('wl-undo')) wlUndo(it, m);
+});
+function thumbUrl(u){ return String(u).replace('/t/p/w500/','/t/p/w154/'); }   // small picture for a small row
+async function wlPost(it, url, body){       // -> the answer, or null if it wasn't saved
+  if(it.dataset.busy) return null;
+  it.dataset.busy='1'; it.querySelector('.wl-msg').textContent='';
+  let d=null;
+  try{ const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+       d=await r.json(); if(!r.ok || !d.ok) d=null; }catch(e){ d=null; }
+  delete it.dataset.busy;
+  if(d && d.stats) setTally(d.stats);
+  return d;
+}
+/* The film moves right away, but its row stays, greyed out, with an Undo
+   button. The row is gone the next time the window is opened. */
+async function wlAct(it, m, url, body, what){
+  const kind=wlKind, shown=wlItems, d=await wlPost(it, url, body);
+  if(!d){ it.querySelector('.wl-msg').textContent='That didn’t save. Please try again.'; return; }
+  m._done=what; m._undo=d.undo||'';          // kept with the film, so searching doesn't lose it
+  wlKeep(kind, m, shown);
+  it.querySelector('.wl-what').textContent=what;
+  it.classList.add('done'); wlRecount();
+  it.querySelector('.wl-undo').focus({preventScroll:true});
+}
+async function wlUndo(it, m){
+  const g=wlGrey[wlKind], d=await wlPost(it,'/api/list-undo',{undo:m._undo});
+  if(!d){ it.querySelector('.wl-what').textContent='Couldn’t undo. Please try again.'; return; }
+  m._done=m._undo=null; if(g) g.films.delete(m.id);
+  it.classList.remove('done'); wlRecount();
 }
 function lazyPosters(){
   const ph=document.querySelectorAll('#wl-list .wl-thumb[data-pid]'); if(!ph.length) return;
@@ -3307,7 +4341,8 @@ function lazyPosters(){
       if(!e.isIntersecting) return;
       const el=e.target, pid=el.dataset.pid; obs.unobserve(el); el.removeAttribute('data-pid');
       try{ const d=await (await fetch('/api/poster?id='+pid)).json();
-        if(d.poster){ const img=new Image(); img.className='wl-thumb'; img.alt=''; img.src=d.poster; el.replaceWith(img); } }catch(e){}
+        if(d.poster){ const m=wlItems.find(x=>x.id===+pid); if(m) m.poster=d.poster;
+          const img=new Image(); img.className='wl-thumb'; img.alt=''; img.src=thumbUrl(d.poster); el.replaceWith(img); wlFadeIn(img); } }catch(e){}
     });
   }, {root:document.getElementById('wl-list'), rootMargin:'250px'});
   ph.forEach(el=>wlPosterObserver.observe(el));
@@ -3332,7 +4367,7 @@ function projIdle(){
   const btn=document.getElementById('night-pick'); btn.textContent='Start the projector'; btn.disabled=false;
   document.getElementById('night-note').textContent='';
   const el=document.getElementById('proj'); el.classList.remove('roll');
-  el.innerHTML='<div class="pidle">The lights are off. Check in the buddies who are here tonight, then start the projector — it picks one film for all of you.</div>';
+  el.innerHTML='<div class="pidle">The lights are off. Choose who’s watching tonight, then start the projector. Tastebuds picks one film for all of you.</div>';
 }
 function renderNightParty(){
   const row=document.getElementById('night-party'); if(!row) return;
@@ -3340,7 +4375,7 @@ function renderNightParty(){
   try{ localStorage.setItem('nightParty', JSON.stringify([...nightParty])); }catch(e){}
   row.innerHTML='<span class="np-lbl">Tonight:</span><button class="npf you" tabindex="-1">You</button>'+
     friends.map(f=>'<button class="npf'+(nightParty.has(f.name)?' on':'')+'" data-n="'+escAttr(f.name)+'" title="'+
-      (f.model?'Taste model imported':'No taste model in their file — scored by similarity to their likes')+'">'+esc(f.name)+
+      (f.model?'Tastebuds knows their taste well':'Tastebuds compares films with the ones they liked')+'">'+esc(f.name)+
       '<span class="npx" title="Remove '+escAttr(f.name)+' and their imported file">&times;</span></button>').join('')+
     '<button class="ghost" id="night-add">Add a buddy</button>';
   row.querySelectorAll('.npf[data-n]').forEach(b=>b.onclick=(e)=>{
@@ -3363,7 +4398,7 @@ function renderNightParty(){
 function tierLine(p){
   const k=p.scores?Object.keys(p.scores).length:1;
   if(p.tier===0) return k>1?"On everyone's watchlist":"On your watchlist";
-  if(p.tier>=k) return "A fresh pick — on nobody's list yet";
+  if(p.tier>=k) return "A new find that isn't on anyone's watchlist yet";
   return 'On '+(k-p.tier)+' of '+k+' watchlists'+(p.on&&p.on.length?' — '+p.on.map(esc).join(', '):'');
 }
 function project(p){
@@ -3378,8 +4413,8 @@ function project(p){
     '<h1>'+esc(p.title)+' <span class="yr">('+esc(String(p.year||''))+')</span></h1>'+
     (genres?'<div class="pmeta">'+esc(genres)+'</div>':'')+
     '<div class="ptier">'+tierLine(p)+'</div>'+
-    (scores?'<div class="pscores">'+scores+(p.weakest&&Object.keys(p.scores).length>1?' · weakest fan: '+esc(p.weakest):'')+
-      (p.floored?' · below someone\'s floor':'')+'</div>':'')+
+    (scores?'<div class="pscores">'+scores+tip(NIGHT_TIP)+
+      (p.weakest&&Object.keys(p.scores).length>1?'<br>Least excited: '+esc(p.weakest)+(p.floored?', who may not enjoy this one':''):'')+'</div>':'')+
     whys+
     (p.link?'<div class="pmeta" style="margin-top:10px"><a href="'+escAttr(p.link)+'" target="_blank" rel="noopener">Open on TMDb</a></div>':'');
   el.classList.add('roll');
@@ -3395,7 +4430,7 @@ async function nightPick(){
   const btn=document.getElementById('night-pick'), note=document.getElementById('night-note');
   if(nightPicks.length){
     nightIdx=(nightIdx+1)%nightPicks.length; project(nightPicks[nightIdx]);
-    note.textContent = nightIdx===nightPicks.length-1 ? 'That was the last one — next wraps around.' : '';
+    note.textContent = nightIdx===nightPicks.length-1 ? 'That’s the last one. Next pick starts again from the first.' : '';
     return;
   }
   btn.disabled=true; note.textContent='The projector is warming up…';
@@ -3403,14 +4438,14 @@ async function nightPick(){
   try{ d=await (await fetch('/api/movie-night',{method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify({party:[...nightParty], n:12, combine:nightCombine, model:modelPref})})).json(); }catch(e){}
   btn.disabled=false;
-  if(!d||!d.ok){ note.textContent=(d&&d.error)?String(d.error):'The projector jammed — try again.'; return; }
+  if(!d||!d.ok){ note.textContent=(d&&d.error)?String(d.error):'The projector jammed. Please try again.'; return; }
   nightPicks=(d.data&&d.data.picks)||[]; nightIdx=-1;
   if(!nightPicks.length){
-    document.getElementById('proj').innerHTML='<div class="pidle">'+esc((d.data&&d.data.message)||'Nothing to pick from yet — fill those watchlists.')+'</div>';
+    document.getElementById('proj').innerHTML='<div class="pidle">'+esc((d.data&&d.data.message)||'Nothing to pick from yet. Add a few films to your watchlists first.')+'</div>';
     note.textContent=''; return;
   }
   note.textContent=(d.data.filtered_by_providers?'Limited to your streaming services. ':'')+
-    ((d.data.missing&&d.data.missing.length)?('Skipped (not imported): '+d.data.missing.map(esc).join(', ')+'.'):'');
+    ((d.data.missing&&d.data.missing.length)?('Not included, because their file is missing: '+d.data.missing.map(esc).join(', ')+'.'):'');
   btn.textContent='Next pick';
   nightIdx=0; project(nightPicks[0]);
 }
@@ -3466,11 +4501,70 @@ async function openAbout(){
     const d=await (await fetch('/api/about')).json();
     document.getElementById('about-ver').textContent=d.version||'';
     document.getElementById('about-data').hidden=!d.can_open;
+    document.getElementById('about-update').hidden=!d.update;      // the computer updates itself; phones don't
+    if(d.update && d.update.state!=='idle') updFollow(d.update);   // pick up a download already under way
     document.getElementById('about-dir').textContent=d.data_dir||'';
     const logo=document.getElementById('about-tmdb-logo');
     if(d.tmdb_logo){ logo.src='/tmdb-logo.svg'; logo.hidden=false; }
   }catch(e){}
 }
+/* Updates: Check for updates -> Download -> Install. Nothing is contacted
+   until the button is pressed. */
+let updNext=updCheck, updTimer=null;     // what the button does next
+function updShow(msg, label, next, o){
+  o=o||{};
+  document.getElementById('upd-msg').innerHTML=msg;
+  const b=document.getElementById('upd-btn'), bar=document.getElementById('upd-bar'), l=document.getElementById('upd-link');
+  b.hidden=!label; b.textContent=label||''; b.disabled=!next; updNext=next||null;
+  b.className='pbtn '+(o.primary?'primary':'cancel');
+  bar.hidden=o.progress==null; if(o.progress!=null) bar.firstElementChild.style.width=o.progress+'%';
+  if(o.page) l.href=o.page;
+  l.hidden=!o.link; if(o.link) l.textContent=o.link;
+}
+async function updPost(path){ return (await fetch('/api/update/'+path,{method:'POST'})).json(); }
+async function updCheck(){
+  updShow('','Checking…');
+  let d; try{ d=await updPost('check'); }catch(e){ d={ok:false,error:'Couldn’t check for updates. Please try again.'}; }
+  if(!d.ok){ updShow(esc(d.error),'Try again',updCheck,{page:d.page,link:d.page?'Open the download page':''}); return; }
+  if(!d.newer){ updShow('Tastebuds is up to date.','Check again',updCheck); return; }
+  const head='<b>Tastebuds '+esc(d.latest)+'</b> is available. You have '+esc(d.current)+'.';
+  if(d.can_install) updShow(head,'Download update'+(d.size?' ('+Math.max(1,Math.round(d.size/1e6))+' MB)':''),updDownload,{primary:true,page:d.page,link:'What’s new'});
+  else updShow(head+' This copy runs from its code folder. To update it, run <code>git pull</code> there, or download the app.','Check again',updCheck,{page:d.page,link:'Open the download page'});
+}
+async function updDownload(){
+  updShow('Starting the download…','',null,{progress:0});
+  let d; try{ d=await updPost('download'); }catch(e){ d={ok:false,error:'Couldn’t start the download. Please try again.'}; }
+  if(!d.ok){ updShow(esc(d.error),'Try again',updCheck); return; }
+  updPoll();
+}
+function updPoll(){
+  clearTimeout(updTimer);
+  updTimer=setTimeout(async ()=>{
+    try{ updFollow(await (await fetch('/api/update/status')).json()); }catch(e){ updPoll(); }
+  }, 500);
+}
+const UPD_MAC=/Mac/.test(navigator.platform);
+function updFollow(u){
+  if(u.state==='downloading'){
+    const pc=u.total?Math.min(100,Math.round(100*u.done/u.total)):0;
+    updShow('Downloading Tastebuds '+esc(u.version)+'… '+pc+'%','',null,{progress:pc}); updPoll();
+  } else if(u.state==='ready'){
+    updShow('<b>Tastebuds '+esc(u.version)+'</b> is ready to install. Tastebuds will close, and '+
+      (UPD_MAC ? 'a window will open. Drag Tastebuds onto the Applications folder, choose <b>Replace</b>, then open Tastebuds again.'
+               : 'the installer will open. Follow its steps, and Tastebuds opens again at the end.')+
+      ' Your ratings stay where they are.','Install update',updInstall,{primary:true});
+  } else if(u.state==='error'){
+    updShow(esc(u.error||'The download didn’t finish.'),'Try again',updCheck);
+  } else if(u.state==='installing'){
+    updShow('Opening the installer. Tastebuds is closing…','');
+  }
+}
+async function updInstall(){
+  updShow('Opening the installer. Tastebuds is closing…','');
+  let d=null; try{ d=await updPost('install'); }catch(e){}
+  if(d && !d.ok) updShow(esc(d.error),'Try again',updCheck);
+}
+document.getElementById('upd-btn').onclick = ()=>{ if(updNext) updNext(); };
 document.getElementById('about-btn').onclick = openAbout;
 document.getElementById('about-open').onclick = ()=>fetch('/api/open-data-folder',{method:'POST'});
 document.getElementById('close-about').onclick = ()=>document.getElementById('about-overlay').classList.remove('open');
@@ -3480,7 +4574,6 @@ document.getElementById('pair-overlay').onclick = e=>{ if(e.target.id==='pair-ov
 
 document.getElementById('night-switch').onclick = nightToggle;
 document.getElementById('night-pick').onclick = nightPick;
-document.getElementById('night-providers').onclick = openProviders;
 let nightCombine='least_misery';
 try{ const c=localStorage.getItem('nightCombine');
   if(['least_misery','average','avg_no_misery'].indexOf(c)>=0) nightCombine=c; }catch(e){}
@@ -3503,10 +4596,12 @@ function onbShow(){
   document.querySelectorAll('#onb-overlay .onb-step').forEach(s=>s.classList.remove('on'));
   const el=document.getElementById('onb-'+onbSteps[onbIdx]); if(el) el.classList.add('on');
   document.getElementById('onb-dots').innerHTML = onbSteps.map((s,i)=>'<span class="odot'+(i<=onbIdx?' on':'')+'"></span>').join('');
-  document.getElementById('onb-count').textContent = 'Step '+(onbIdx+1)+' of '+onbSteps.length;
+  document.getElementById('onb-dots').style.visibility = onbSteps.length>1 ? '' : 'hidden';
+  document.getElementById('onb-count').textContent = onbSteps.length>1 ? 'Step '+(onbIdx+1)+' of '+onbSteps.length : '';
 }
 function onbNext(){ if(onbIdx<onbSteps.length-1){ onbIdx++; onbShow(); } }
-function onbBack(){ if(onbIdx>0){ onbIdx--; onbShow(); } }
+function onbBack(){ if(onbIdx>0){ onbIdx--; onbShow(); } else onbCloseOverlay(); }
+function openKeyEntry(){ onbOpen(true); onbSteps=['key']; onbIdx=0; onbShow(); }   // the key step on its own
 function onbOpen(showKey){
   onbSteps = showKey ? ['welcome','key','channel','rate'] : ['welcome','channel','rate'];
   onbIdx=0; onbSeed=null;
@@ -3528,7 +4623,8 @@ async function onbSaveKey(){
   let d; try{ d=await (await fetch('/api/set-key',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key:key})})).json(); }
   catch(e){ err.textContent='Could not reach the app. Is it still running?'; return; }
   if(!d.ok){ err.textContent=d.error||'That key didn’t work.'; return; }
-  err.textContent=''; onbNext();
+  err.textContent='';
+  if(onbSteps.length===1){ onbCloseOverlay(); loadNext(); } else onbNext();
 }
 async function onbSearch(){
   const q=document.getElementById('onb-q').value.trim(), box=document.getElementById('onb-res');
@@ -3569,6 +4665,7 @@ document.getElementById('onb-overlay').onclick = e=>{ if(e.target.id==='onb-over
 
 (async function boot(){
   let st={}; try{ st=await (await fetch('/api/state')).json(); }catch(e){}
+  showWhere(st.where); onComputer=!!st.local;
   document.getElementById('pair-btn').hidden = !st.local;   // the computer itself pairs; phones don't
   onboardingActive = !!st.needs_onboarding;   // only on a genuinely fresh install
   if(onboardingActive){ onbOpen(!st.has_key); } else { loadNext(); }
@@ -3629,7 +4726,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not (LAN_MODE and PAIR_TOKEN and parse_qs(p.query).get("t", [""])[0] == PAIR_TOKEN):
                     self._send(403, "<html><body style='font-family:sans-serif;padding:40px'>"
                                     "<h3>Tastebuds</h3><p>This device isn't paired. On the computer "
-                                    "running Tastebuds, open <b>Pair a phone</b> and scan the QR code."
+                                    "running Tastebuds, click the phone button at the top and scan the code."
                                     "</p></body></html>", "text/html; charset=utf-8")
                     return
             local = self._is_local_peer()
@@ -3682,16 +4779,20 @@ class Handler(BaseHTTPRequestHandler):
             local = self._is_local_peer()
             self._send(200, json.dumps({
                 "version": VERSION,
+                "update": update_status() if local else None,
                 "data_dir": DATA_DIR if local else None,
                 "can_open": local,
                 "tmdb_logo": os.path.exists(os.path.join(SCRIPT_DIR, "assets", "tmdb-logo.svg"))}))
+            return
+        if p.path == "/api/update/status":
+            self._send(200, json.dumps(update_status()))
             return
         if self.path.startswith("/api/next"):
             from urllib.parse import urlparse, parse_qs
             sl = parse_qs(urlparse(self.path).query).get("shortlist", ["0"])[0] == "1"
             m = next_candidate(include_shortlist=sl)
             if isinstance(m, dict) and m.get("error"):
-                payload = {"error": m["error"], "stats": stats()}
+                payload = {"error": m["error"], "detail": m.get("detail"), "stats": stats()}
             else:
                 if m:
                     m["director"] = fetch_director(m["id"])
@@ -3719,11 +4820,26 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, json.dumps({"results": search_keywords(q)}))
         elif self.path.startswith("/api/state"):
             self._send(200, json.dumps({"needs_onboarding": needs_onboarding(), "has_key": bool(API_KEY),
+                                        "where": load_providers(),
                                         "lan": LAN_MODE, "local": self._is_local_peer()}))
         elif self.path.startswith("/api/weights"):
             self._send(200, json.dumps({"weights": load_weights()}))
         elif self.path.startswith("/api/watchlist"):
             self._send(200, json.dumps({"items": get_watchlist()}))
+        elif self.path.startswith("/api/not-interested"):
+            self._send(200, json.dumps({"items": get_not_interested()}))
+        elif self.path.startswith("/api/search-festival"):
+            from urllib.parse import urlparse, parse_qs
+            q = parse_qs(urlparse(self.path).query).get("q", [""])[0]
+            try:
+                self._send(200, json.dumps({"results": search_festivals(q)}))
+            except Exception:
+                self._send(200, json.dumps({"results": [], "error": "unreachable"}))
+        elif self.path.startswith("/api/festival"):
+            from urllib.parse import urlparse, parse_qs
+            qs = parse_qs(urlparse(self.path).query)
+            self._send(200, json.dumps(festival_status(qs.get("id", [""])[0], qs.get("name", [""])[0][:120],
+                                                       retry=qs.get("retry", [""])[0] == "1")))
         elif self.path.startswith("/api/rated"):
             from urllib.parse import urlparse, parse_qs
             st = parse_qs(urlparse(self.path).query).get("status", ["3"])[0]
@@ -3765,12 +4881,28 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if self.path in ("/api/pair/enable", "/api/pair/disable", "/api/pair/autostart",
-                         "/api/open-data-folder"):
+                         "/api/open-data-folder", "/api/share/save",
+                         "/api/update/check", "/api/update/download", "/api/update/install"):
             if not self._is_local_peer():   # only the computer itself may flip these
                 self._send(403, json.dumps({"error": "forbidden"}))
                 return
             if self.path == "/api/open-data-folder":
                 self._send(200, json.dumps({"ok": open_data_folder()}))
+                return
+            if self.path == "/api/share/save":
+                try:
+                    fname = save_share_file(json.loads(raw.decode("utf-8") or "{}").get("name"))
+                    self._send(200, json.dumps({"ok": True, "file": fname}))
+                except Exception as e:
+                    self._send(500, json.dumps({"ok": False, "error": str(e)}))
+                return
+            if self.path == "/api/update/check":
+                self._send(200, json.dumps(check_for_update()))
+                return
+            if self.path in ("/api/update/download", "/api/update/install"):
+                ok, msg = (start_update_download() if self.path.endswith("/download")
+                           else install_update())
+                self._send(200, json.dumps({"ok": ok, "error": msg, "platform": sys.platform}))
                 return
             if self.path == "/api/pair/autostart":
                 try:
@@ -3792,38 +4924,43 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/api/rate"):
             try:
                 body = json.loads(raw.decode("utf-8"))
+                mid = int(body["movie"]["id"])
                 with _io_lock:
+                    snap = film_snapshot(mid)
                     record_rating(body["movie"], body["rating"])
                     if body.get("stack", True):   # recommender manages its own undo
-                        _action_stack.append({"type": "rate", "movie": body["movie"]})
+                        _action_stack.append({"movie": body["movie"], "snap": snap})
+                    ticket = undo_ticket(mid, snap)
             except Exception as e:
                 self._send(400, json.dumps({"error": str(e)}))
                 return
-            self._send(200, json.dumps({"ok": True, "stats": stats()}))
+            self._send(200, json.dumps({"ok": True, "undo": ticket, "stats": stats()}))
 
         elif self.path.startswith("/api/watchlist"):
             try:
                 body = json.loads(raw.decode("utf-8"))
+                mid = int(body["movie"]["id"])
                 with _io_lock:
+                    snap = film_snapshot(mid)
                     # a re-shown shortlist film moves to the watchlist, never duplicates
-                    remove_row_by_id(MD_PATH, MD_ID_COL, int(body["movie"]["id"]))
+                    remove_row_by_id(MD_PATH, MD_ID_COL, mid)
                     append_watchlist(body["movie"])
                     if body.get("stack", True):   # recommender manages its own undo
-                        _action_stack.append({"type": "watch", "movie": body["movie"]})
+                        _action_stack.append({"movie": body["movie"], "snap": snap})
+                    ticket = undo_ticket(mid, snap)
             except Exception as e:
                 self._send(400, json.dumps({"error": str(e)}))
                 return
-            self._send(200, json.dumps({"ok": True, "stats": stats()}))
+            self._send(200, json.dumps({"ok": True, "undo": ticket, "stats": stats()}))
 
         elif self.path.startswith("/api/not-interested"):
             try:
                 body = json.loads(raw.decode("utf-8"))
-                with _io_lock:
-                    append_not_interested(body["movie"])
+                ticket = set_status(body["movie"], "not-interested")   # leaves the Not seen list too
             except Exception as e:
                 self._send(400, json.dumps({"error": str(e)}))
                 return
-            self._send(200, json.dumps({"ok": True, "stats": stats()}))
+            self._send(200, json.dumps({"ok": True, "undo": ticket, "stats": stats()}))
 
         elif self.path.startswith("/api/rec-undo"):
             # reverse the last action taken in the recommender (rate / watch / not-interested)
@@ -3832,7 +4969,9 @@ class Handler(BaseHTTPRequestHandler):
                 mv = body.get("movie") or {}
                 mid = int(mv["id"]); t = body.get("type")
                 with _io_lock:
-                    if t == "rate":
+                    if body.get("undo") and redeem_undo(body["undo"]) is not None:
+                        pass                      # exact undo: every list as it was
+                    elif t == "rate":             # no ticket (app restarted): plain removal
                         remove_row_by_id(MD_PATH, MD_ID_COL, mid)
                     elif t == "watch":
                         remove_row_by_id(WATCHLIST_PATH, WATCH_ID_COL, mid)
@@ -3848,11 +4987,22 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path.startswith("/api/setstatus"):
             try:
                 body = json.loads(raw.decode("utf-8"))
-                set_status(body["movie"], str(body["status"]))
+                ticket = set_status(body["movie"], str(body["status"]))
             except Exception as e:
                 self._send(400, json.dumps({"error": str(e)}))
                 return
-            self._send(200, json.dumps({"ok": True, "stats": stats()}))
+            self._send(200, json.dumps({"ok": True, "undo": ticket, "stats": stats()}))
+
+        elif self.path.startswith("/api/list-undo"):
+            # the Undo button on a greyed-out row in one of the lists
+            try:
+                ticket = json.loads(raw.decode("utf-8")).get("undo")
+                with _io_lock:
+                    done = redeem_undo(ticket) is not None
+            except Exception as e:
+                self._send(400, json.dumps({"ok": False, "error": str(e)}))
+                return
+            self._send(200, json.dumps({"ok": done, "stats": stats()}))
 
         elif self.path.startswith("/api/set-key"):
             try:
@@ -3866,13 +5016,11 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path.startswith("/api/wl-remove"):
             try:
                 body = json.loads(raw.decode("utf-8")) if raw else {}
-                mid = int(body["id"])
-                with _io_lock:
-                    remove_row_by_id(WATCHLIST_PATH, WATCH_ID_COL, mid)
+                ticket = remove_from_list(int(body["id"]), str(body.get("list") or "watchlist"))
             except Exception as e:
                 self._send(400, json.dumps({"error": str(e)}))
                 return
-            self._send(200, json.dumps({"ok": True, "stats": stats()}))
+            self._send(200, json.dumps({"ok": True, "undo": ticket, "stats": stats()}))
 
         elif self.path.startswith("/api/weights"):
             try:
@@ -3998,14 +5146,11 @@ class Handler(BaseHTTPRequestHandler):
                 if _action_stack:
                     act = _action_stack.pop()
                     mv = act["movie"]
-                    if act["type"] == "watch":
-                        remove_row_by_id(WATCHLIST_PATH, WATCH_ID_COL, mv["id"])
-                    else:
-                        remove_row_by_id(MD_PATH, MD_ID_COL, mv["id"])
+                    restore_film(int(mv["id"]), act["snap"])   # a Not seen film gets its old entry back
                     _shown_session.discard(mv["id"])
                     _last_shown = mv
                     movie = mv
-            self._send(200, json.dumps({"movie": movie, "stats": stats()}))
+            self._send(200, json.dumps({"movie": movie, "nothing": movie is None, "stats": stats()}))
         else:
             self._send(404, json.dumps({"error": "not found"}))
 
@@ -4039,9 +5184,28 @@ def create_server(lan=False, port=None):
     return server, local_url
 
 
+def check_festival(name):
+    """python3 tastebuds.py --festival "Sundance Film Festival": what Wikidata
+    knows about a festival, without touching your data."""
+    hits = search_festivals(name)
+    if not hits:
+        print("  Nothing found for %r." % name)
+        return
+    for h in hits:
+        print("  %-12s %s (%s)" % (h["id"], h["name"], h["about"]))
+    best = next((h for h in hits if h["name"].lower() == name.lower()), hits[0])
+    print("\n  Asking Wikidata about %s. This can take a minute..." % best["name"])
+    films = festival_films(best["id"], best["name"], patience=300)
+    print("  %s: %d films shown, %d nominated, %d awarded" % (
+        best["name"], len(films["shown"]), len(films["nominated"]), len(films["won"])))
+
+
 def main():
     if "--version" in sys.argv:
         print("Tastebuds " + VERSION)
+        return
+    if "--festival" in sys.argv:
+        check_festival(" ".join(sys.argv[sys.argv.index("--festival") + 1:]) or "Sundance Film Festival")
         return
     lan = ("--lan" in sys.argv) or os.environ.get("TASTEBUDS_LAN") == "1"
     port = None
@@ -4052,7 +5216,7 @@ def main():
             pass
     if not API_KEY:
         print("\n  Note: no TMDb API key found.")
-        print("        Put it in tmdb_key.txt next to this script, or run:")
+        print("        Paste it in the app, put it in %s, or run:" % KEY_PATH)
         print("          export TMDB_API_KEY=your_key_here")
         print("        Free key: https://www.themoviedb.org/settings/api")
         print("        Starting anyway so you can see the UI.\n")

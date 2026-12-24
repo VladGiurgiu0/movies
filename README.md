@@ -86,57 +86,69 @@ up front, and everything the app writes stays in plain files you own.
   - Films marked **Not seen** sit out by default; a toggle at the bottom of
     **Channels** re-shows them so you can re-decide — re-rating replaces the old
     entry, never duplicates it. A small **i** in each window's footer explains
-    exactly which file every button writes to and how it trains your model.
-- **Your lists, one tap away** — the stats line sits above the card, visible on
-  both faces. Click the **Watchlist** count to slide up a sheet of everything
-  you've saved, each with its poster; mark one **watched** (it moves into your
-  ratings), remove it, or open it on TMDb. The **Liked** and **Disliked** counts
-  open the same sheet for your rating history, where you can re-rate any film.
-- **Channels** — the pools your movies come from, built four ways: by **genre**,
+    in plain English what every button does.
+- **My lists** — one window for all your films, above the card and visible on
+  both faces. Switch between **Watchlist**, **Liked**, **Indifferent**,
+  **Disliked**, **Not seen**, and **Not interested**, and search by title,
+  director, genre, or year. Click a film's title to open it on TMDb, or move it
+  to another list. A film you've just moved or removed stays in place, greyed
+  out, with an **Undo** button until you close the window; undo puts the entry
+  back exactly as it was, original date included. Films in *Not interested* can
+  be allowed as suggestions again.
+- **Find a movie** — the magnifier next to **My lists**. Search for any film and add
+  it to a list, or change what you said about it before.
+- **Channels** — the pools your movies come from, built five ways: by **genre**,
   **"more like a movie"** you love (TMDb's neighbours of a seed film), **films by
-  a person** (a director or actor), or a **keyword** (a real TMDb tag, picked from
+  a person** (a director or actor), a **festival or award** (films shown,
+  nominated, or awarded at Sundance, Cannes, the Oscars, and many others), or a
+  **keyword** (a real TMDb tag, picked from
   live results with film counts, with an *any / all* switch). Mix as many as you
   like; your taste model ranks whatever they bring in. Toggle, edit, or remove any
   of them; they persist to `channels.json`.
 - **Where you watch** — pick your **country and streaming services** (Netflix,
-  MUBI, Disney+, …) and the films you discover, in *both* the rater and the
-  recommender, are limited to titles you can actually stream. Leave it off to see
-  everything. Powered by TMDb's JustWatch data; saved to `providers.json`.
+  MUBI, Disney+, …) at the top of the window, and everything Tastebuds shows you
+  is limited to titles you can actually stream: Rate Movies, Recommendations
+  (friends' favorites included), and Movie night. The button turns blue while the
+  filter is on. Your own lists always show everything. Powered by TMDb's JustWatch
+  data; saved to `providers.json`.
 - **Never repeats** — anything already in `movies.md`, `watchlist.md`, or
   `not-interested.md` is skipped, and **the recommender won't re-show a film
   you've already seen this session**, so every "Next" is fresh.
 - **Undo last action** in *both* windows — each keeps its **own history**, so
-  undo in one never reverses something done in the other. In the recommender it
+  undo in one never reverses something done in the other. A film that was on your
+  Not seen list goes back there. In the recommender it
   also steps back through **Next recommendation**, so a skipped film is one
   click from returning.
 - **Train** (in the **Model** panel) — learns a model from your ratings and shows
-  its cross-validated quality and your top "taste drivers", with plain-language
-  tooltips for the jargon. A **model switch** gives you the final say: *Auto*
+  in plain English how well it works and what shapes your recommendations, with
+  the technical numbers underneath. A **model switch** gives you the final say: *Auto*
   (cross-validation decides), or force *Similarity*, *Linear*, or *FM* — the
   choice applies everywhere, including Movie night.
 - **Recommend** — surfaces films ranked by your taste, **one at a time** with a
   **Next** button and a **Safe / Balanced / Exploratory** control; rate /
   add-to-watchlist / mark *Not interested* on any pick inline. Powered by
   [`ml-recommender/`](ml-recommender/).
-- **Share & friends** — **export your taste** to a small file (the **Share**
-  button on the rater): your liked and disliked films, your watchlist, the ids
-  of what you've seen, and — once trained — your **taste model**. **Import
-  friends' files** (the **Friends** panel on the recommender) — one database per
-  friend; older likes-only files still import fine. A **"from" menu** switches
+- **Share with friends** — the share button next to **My lists**. **Save your taste
+  file** and send it: your liked and disliked films, your watchlist, the ids of
+  what you've seen, and — once trained — your **taste model**. **Add a friend's
+  file** in the same place; older likes-only files still work. In
+  Recommendations, a **"from" menu** switches
   whose taste you recommend from: *your* taste or any friend's.
 - **Movie night** — flip the **light switch** above the card and the lights go
   down: a projector screen takes the card's place. Check in the buddies who are
   there, start the projector, and it picks **one film for all of you**:
-  candidates come from everyone's watchlists in tiers (on *everyone's* list
-  first, then *most*, then *any*, then a fresh pick), filtered to your streaming
-  services. Every participant's taste scores every candidate — their exported
+  candidates come from everyone's watchlists (plus a few fresh finds when those
+  run short), filtered to your streaming services. Being on watchlists gives a
+  film a head start, but your tastes decide. Every participant's taste scores every candidate — their exported
   model when available, otherwise similarity to their likes and dislikes — and
   the group chooses **how to decide**: *Nobody suffers* (least misery, the
-  default), *Crowd pleaser* (average), or *With a floor* (average, but films
+  default), *Crowd pleaser* (average), or *Best of both* (average, but films
   someone scores very low sink to the back). Each person's match and a one-line
   **why** are shown on screen, and buddies can be added or removed right from
   the panel. See [How movie night decides](#how-movie-night-decides-and-why)
   for the research behind these choices.
+- **Updates** — **About → Check for updates** looks for a newer version, downloads
+  it, checks it, and opens the installer. See [Updating](#updating).
 - **Guided first run** — on a fresh start, a short onboarding helps you paste your
   TMDb key, make your first channel (just name a film you love), and learn how
   rating works — so there's something to do from minute one.
@@ -177,8 +189,9 @@ Then give the key to the app in **either** way:
 
 - **Option A (in the app):** just run it — the **first-run onboarding** asks for
   your key and saves it to `tmdb_key.txt` for you. No file editing needed.
-- **Option B (file):** create a file named `tmdb_key.txt` next to `tastebuds.py`
-  and paste the key as its only contents.
+- **Option B (file):** create a file named `tmdb_key.txt` in your data folder
+  (`~/Tastebuds`; **About** shows where it is) and paste the key as its only
+  contents.
 - **Option C (env var):** `export TMDB_API_KEY=your_key_here`
 
 > Your key is personal — keep it private. `tmdb_key.txt` and `.env` are listed in
@@ -204,7 +217,7 @@ or move (move the folder + set `TASTEBUDS_HOME`, and everything follows).
 
 ## On your phone or tablet (home Wi-Fi)
 
-Pairing is **off until you switch it on**. Click **Pair a phone** (top right,
+Pairing is **off until you switch it on**. Click the **phone** button (top right,
 next to the Movie night switch) and then **Turn on pairing**: from then until
 you quit (or click **Turn off pairing**), phones and tablets on the same Wi-Fi
 can reach Tastebuds — but only those that scan the code. Your computer may ask
@@ -271,15 +284,41 @@ Your data lives in plain files in `%USERPROFILE%\Tastebuds`, and installing,
 updating, or uninstalling never touches it. **About → Open data folder** shows it
 in Explorer (the same button opens Finder on a Mac).
 
+## Updating
+
+Open **About** and click **Check for updates**. Nothing is contacted until you
+do. If there is a newer version, the downloaded app fetches the installer from
+this repository's Releases, compares it with the SHA-256 checksum GitHub
+publishes for that file, and opens it only if they match. Then Tastebuds closes
+so it can be replaced:
+
+- **Mac:** drag Tastebuds onto Applications in the window that opens, choose
+  **Replace**, and open Tastebuds again.
+- **Windows:** click through the installer; Tastebuds starts again at the end.
+
+Your data folder is never touched. Versions before 1.1.0 don't have this button:
+download the new version once from the links at the top. A copy that runs from
+the code folder (DEV_Tastebuds, or `python3 tastebuds.py`) only tells you about
+the new version; update it with `git pull`.
+
 ## Channels
 
 Channels are the pools your movies are drawn from. Open **Channels** to add as
-many as you like — and toggle, **edit**, or remove any. There are four kinds:
+many as you like — and toggle, **edit**, or remove any. There are five kinds:
 
 - **Genre** — pick one or more genres and a style.
 - **More like a movie** — name a film you love; you get TMDb's neighbours of it.
 - **Films by a person** — a director or actor; you get films they were cast or
   crew on.
+- **Festival or award** — pick Sundance, Cannes, Berlin, Venice, the Oscars, or
+  search for another, then choose films that were *shown*, *nominated*, or
+  *awarded* there. TMDb doesn't offer this information to apps yet, so it comes
+  from [Wikidata](https://www.wikidata.org), the free database behind Wikipedia.
+  Volunteers write it, so some films are missing, more so for smaller festivals.
+  The first lookup of a festival can take a minute. It runs in the background, so
+  you can add the channel right away.
+  To see what it knows about one:
+  `python3 tastebuds.py --festival "Sundance Film Festival"`
 - **Keyword** — search TMDb's tags and pick a real one (shown with its film
   count), with an **any / all** switch when you add several.
 
@@ -305,6 +344,8 @@ pools just need to point in roughly the right direction. Channels live in
 | `providers.json` | **no** (git-ignored) | your country + chosen streaming services |
 | `friends.json` | **no** (git-ignored) | imported friends (one entry per friend: likes, dislikes, watchlist, seen ids, and their taste model when shared) |
 | `director_cache.json` | **no** (git-ignored) | cached director names — auto-created, makes cards load faster |
+| `festival_cache.json` | **no** (git-ignored) | which films belong to your festival channels — auto-created, refreshed monthly |
+| `*-tastebuds.json` | **no** (git-ignored) | your taste file, when you save one to share |
 | `poster_cache.json` | **no** (git-ignored) | cached poster paths for the watchlist view — auto-created |
 | `model_weights.json` | **no** (git-ignored) | how strongly each reaction trains your model — set in the Model panel |
 | `tmdb_key.txt` | **no** (git-ignored) | your private API key |
@@ -343,6 +384,11 @@ veto expressible — least misery is a minimum over members, which no single
 merged weight vector can represent — and it is also what keeps every pick
 explainable per person [5, 6].
 
+**Watchlists are a head start, not a verdict.** A film on everyone's watchlist
+gets a bonus worth a quarter of the score scale, and a film on some of them gets
+a proportional share. So wanting to see a film counts, but a film that suits the
+group's taste clearly better still wins, whichever decision rule is chosen.
+
 **Rank normalization.** Model probabilities and similarity scores live on
 different scales, so each participant's scores are converted to percentile
 ranks over the shared candidate pool before combining — the standard
@@ -350,7 +396,7 @@ rank-aggregation approach in group recommendation [7].
 
 **Three decision rules, chosen by the group.** *Nobody suffers* (least misery:
 a film's group score is its lowest fan's score), *Crowd pleaser* (the average),
-and *With a floor* (average without misery: the mean, but films below any one
+and *Best of both* (average without misery: the mean, but films below any one
 person's floor sink to the back). These are the strategies people naturally use
 when choosing for their own groups [5]. The literature finds no single best
 rule: two large user studies showed the most effective strategy depends on how
@@ -395,7 +441,9 @@ The downloads for friends are built by GitHub Actions
    `git tag v1.0.1 && git push origin v1.0.1`
 3. The workflow runs the tests, builds the Mac `.dmg` and the Windows installer,
    runs `--selftest` on each built app, and attaches both to a **draft** release.
-   Check it under **Releases**, then press **Publish**.
+   Check it under **Releases**, then press **Publish**. From then on, downloaded
+   copies find it under **About → Check for updates**. (The updater looks for
+   the two file names the workflow uses, so keep them as they are.)
 
 For a dry run without a release, use **Actions → release → Run workflow**; the
 builds are attached to the run as downloadable artifacts.
@@ -443,6 +491,9 @@ builds are attached to the run as downloadable artifacts.
     (UMAP)*.
 
 ## Credits
+
+Festival and award information comes from [Wikidata](https://www.wikidata.org)
+(public domain, CC0).
 
 Movie data and images come from [The Movie Database (TMDB)](https://www.themoviedb.org).
 This product uses the TMDB API but is not endorsed or certified by TMDB.

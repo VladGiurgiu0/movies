@@ -4,6 +4,9 @@
 #   2. git tag v1.0.1 && git push origin v1.0.1
 #   3. wait for this workflow, then open Releases, check the draft, Publish
 #
+# Keep the names Tastebuds-Mac.dmg and Tastebuds-Windows-Setup.exe: the download
+# links and the app's own updater (About > Check for updates) look for them.
+#
 # "Run workflow" on the Actions tab does a dry run: same builds and checks,
 # downloads attached to the run, no release.
 name: release

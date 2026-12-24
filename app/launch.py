@@ -11,10 +11,10 @@ turns it on from the start, as before).
 Windows and Linux: the close button quits (normal manners there).
 `--selftest` runs a headless health check of the build and exits (CI uses it).
 
-macOS lifecycle: the window's close button HIDES the window — the app stays in
-the Dock and the server keeps serving your paired phone or tablet. Click the
-Dock icon to bring it back; quit for real with Cmd+Q or the Dock icon's
-right-click menu. A short log of what the launcher did lands in app.log next
+macOS lifecycle: the window's close button HIDES the app, exactly like Cmd+H —
+it stays in the Dock and the server keeps serving your paired phone or tablet.
+Click the Dock icon to bring it back; quit for real with Cmd+Q or the Dock
+icon's right-click menu. A short log of what the launcher did lands in app.log next
 to your data, for easy debugging.
 """
 import os
@@ -57,6 +57,9 @@ def log(msg):
             f.write("%s  %s\n" % (time.strftime("%H:%M:%S"), msg))
     except Exception:
         pass
+
+
+tastebuds.LOG = log     # slow lookups and the like end up in app.log too
 
 
 def port_in_use(port):
@@ -215,7 +218,8 @@ def main():
                                    min_size=(680, 620))
     log("window %dx%d" % (width, height))
     state = {"dock": False, "hidden": False, "quitting": False,
-             "observer": None, "monitor": None, "term_obs": None, "watchdog": False}
+             "observer": None, "monitor": None, "term_obs": None, "watchdog": False,
+             "awake": None}
 
     def arm_quit_watchdog():
         """Once quitting starts, the process WILL exit — politely if Cocoa
@@ -290,6 +294,23 @@ def main():
 
         exit_fullscreen_then(teardown, "quit")
 
+    tastebuds.QUIT_APP = lambda: really_quit("update")   # About > Install update
+
+    def stay_awake(on):
+        """macOS slows down apps nobody can see (App Nap). While hidden AND
+        serving a paired phone, ask it not to; the Mac itself may still sleep."""
+        try:
+            from Foundation import NSProcessInfo
+            info = NSProcessInfo.processInfo()
+            if on and tastebuds.LAN_MODE and state["awake"] is None:
+                state["awake"] = info.beginActivityWithOptions_reason_(
+                    0x00FFFFFF & ~(1 << 20), "Serving a paired phone or tablet")
+            elif not on and state["awake"] is not None:
+                info.endActivity_(state["awake"])
+                state["awake"] = None
+        except Exception as e:
+            log("app nap setting failed: %s" % e)
+
     def bind_mac_lifecycle():
         """Mac manners without touching pywebview's internals:
         - 'did become active' observer re-shows a hidden window (Dock click);
@@ -309,6 +330,7 @@ def main():
                 if state["hidden"]:
                     log("dock click — showing window")
                     state["hidden"] = False
+                    stay_awake(False)
                     try:
                         window.show()
                     except Exception as e:
@@ -364,10 +386,27 @@ def main():
             state["hidden"] = True
 
             def do_hide():
+                """Hide the whole APP, not just its window. With only the window
+                gone, Tastebuds stays the active app, so clicking its Dock icon
+                doesn't 'activate' it and nothing happens until you switch to
+                another app first. A hidden app hands over to the next one, and
+                macOS brings it back, window included, on the first click."""
                 try:
-                    window.hide()
+                    from AppKit import NSApplication
+                    from Foundation import NSOperationQueue
+
+                    def hide_app():
+                        stay_awake(True)
+                        NSApplication.sharedApplication().hide_(None)
+                        log("app hidden")
+
+                    NSOperationQueue.mainQueue().addOperationWithBlock_(hide_app)
                 except Exception as e:
-                    log("hide failed: %s" % e)
+                    log("app hide failed (%s) — hiding the window instead" % e)
+                    try:
+                        window.hide()
+                    except Exception as e2:
+                        log("hide failed: %s" % e2)
 
             exit_fullscreen_then(do_hide, "hide")   # windowed first, then hide
             return False              # cancel the real close
